@@ -37,6 +37,10 @@ class Config:
     footnotes: bool = True
     captions: bool = False
     math: bool = False
+    # texlens diff: files (patterns relative to the main file's directory)
+    # that the document leaves out on purpose, and files to take unmarked.
+    diff_not_in_document: list[str] = field(default_factory=list)
+    diff_unmarked: list[str] = field(default_factory=list)
 
 
 def macro_name(name: str, with_count: bool = True) -> str:
@@ -83,6 +87,7 @@ _SCHEMA = {
     "macros": {"notes", "changes", "ignore", "words", "rules"},
     "conditionals": {"false", "true", "hidden_environments"},
     "count": {"start", "stop", "footnotes", "captions", "math"},
+    "diff": {"not_in_document", "unmarked"},
 }
 
 
@@ -156,6 +161,10 @@ def load_config(path: Path | None) -> Config:
     for key in ("footnotes", "captions", "math"):
         if key in count:
             setattr(cfg, key, _bool(count[key], f"count.{key}"))
+    diff = data.get("diff", {})
+    for key in ("not_in_document", "unmarked"):
+        if key in diff:
+            setattr(cfg, f"diff_{key}", _list(diff[key], f"diff.{key}"))
     return cfg
 
 

@@ -14,19 +14,31 @@ from pathlib import Path
 from . import __version__
 from .config import (CONFIG_NAME, ConfigError, apply_overrides, find_config,
                      load_config, validate)
+from .diff import DiffError, build
 from .listing import changes, macros, notes
 from .plaintext import NoAbstractError, abstract
 from .source import find_main, load
 from .words import TeXcountError, count_words
 
 
-def _common(parser: argparse.ArgumentParser):
+def _main_and_config(parser: argparse.ArgumentParser):
     parser.add_argument("main", nargs="?", help="main .tex file or its "
                         "directory (default: main.tex, or the only .tex file "
                         "with \\documentclass in the current directory)")
     parser.add_argument("--config", metavar="FILE",
                         help=f"settings file (default: {CONFIG_NAME} next to "
                         "the main file)")
+
+
+def _conditionals(group):
+    group.add_argument("--false-if", action="append", metavar="NAME",
+                       help="a conditional to treat as false, e.g. iffinal")
+    group.add_argument("--true-if", action="append", metavar="NAME",
+                       help="a conditional to treat as true")
+
+
+def _common(parser: argparse.ArgumentParser):
+    _main_and_config(parser)
     group = parser.add_argument_group("macros (add to the settings file)")
     group.add_argument("--note", action="append", metavar="NAME",
                        help="a macro for notes to coauthors, without the "
@@ -41,10 +53,7 @@ def _common(parser: argparse.ArgumentParser):
     group.add_argument("--word", action="append", metavar="NAME=N",
                        help="a macro that prints N words, e.g. sys=1; "
                        "repeatable")
-    group.add_argument("--false-if", action="append", metavar="NAME",
-                       help="a conditional to treat as false, e.g. iffinal")
-    group.add_argument("--true-if", action="append", metavar="NAME",
-                       help="a conditional to treat as true")
+    _conditionals(group)
     parser.add_argument("--json", action="store_true",
                         help="print machine-readable JSON")
 
@@ -54,7 +63,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="texlens",
         description="A lens on your TeX, without the clutter: count the "
         "words of your paper, list its notes to coauthors and revised "
-        "passages, and print its abstract as plain text. Text that never "
+        "passages, print its abstract as plain text, and build a PDF of its "
+        "changes since a commit. Text that never "
         "reaches the PDF (\\iffalse, \\if 0, false \\newif switches, comment "
         "environments) is left out.")
     parser.add_argument("--version", action="version",
@@ -115,6 +125,27 @@ def build_parser() -> argparse.ArgumentParser:
                        "simple macros, such as \\sys, replaced by what they "
                        "print.")
     _common(p)
+
+    p = sub.add_parser("diff", help="build a PDF with the changes since a "
+                       "commit in red (needs latexdiff and latexmk)",
+                       description="Build a PDF of the paper as committed "
+                       "(HEAD), with every change since the BASE commit in "
+                       "red: added text, new citations and references, new "
+                       "footnotes. Deleted text is left out, unless "
+                       "--show-deletions. Only committed files are used, and "
+                       "the working tree is not touched. Exits with 1 when "
+                       "something may be unmarked (see the warnings).")
+    p.add_argument("base", help="the commit to compare with, e.g. a hash, a "
+                   "tag, or HEAD~3")
+    _main_and_config(p)
+    _conditionals(p)
+    p.add_argument("--show-deletions", action="store_true",
+                   help="print deleted text in red, struck through")
+    p.add_argument("-o", "--output", metavar="FILE",
+                   help="the PDF to write (default: "
+                   "MAIN_revision_BASE_DDMM.pdf in the current directory)")
+    p.add_argument("--keep", action="store_true",
+                   help="keep the build directory and print its path")
     return parser
 
 
@@ -131,7 +162,7 @@ def main(argv=None) -> int:
         except (OSError, ValueError):
             pass
         return 1
-    except (ConfigError, TeXcountError, NoAbstractError) as e:
+    except (ConfigError, TeXcountError, NoAbstractError, DiffError) as e:
         print(f"texlens: {e}", file=sys.stderr)
         return 2
     except OSError as e:
@@ -145,6 +176,8 @@ def _run(args) -> int:
     main_file = find_main(args.main)
     cfg = load_config(find_config(main_file, args.config))
     cfg = validate(apply_overrides(cfg, args))
+    if args.command == "diff":
+        return _diff(main_file, cfg, args)
     doc = load(main_file, cfg.false_ifs, cfg.true_ifs,
                cfg.hidden_environments)
     if args.command == "words":
@@ -174,6 +207,14 @@ def _abstract(doc, cfg, args) -> int:
 def _warn(warnings):
     for w in warnings:
         print(f"warning: {w}", file=sys.stderr)
+
+
+def _diff(main_file, cfg, args) -> int:
+    result = build(main_file, args.base, cfg,
+                   show_deletions=args.show_deletions, keep=args.keep,
+                   output=args.output)
+    _warn(result.warnings)
+    return 1 if result.warnings else 0
 
 
 def _print_json(command: str, result, warnings):

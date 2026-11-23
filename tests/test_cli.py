@@ -1,21 +1,10 @@
-import contextlib
-import io
 import json
 import unittest
 
-from texlens.cli import main
-
-from .util import TESTS, ProjectCase, needs_texcount, needs_toml
+from .util import TESTS, ProjectCase, needs_texcount, needs_toml, run
 
 PAPER = str(TESTS / "paper")
 MACROS = ["--note", "fixme", "--change", "rev", "--word", "sys=1"]
-
-
-def run(*argv):
-    out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = main(list(argv))
-    return code, out.getvalue(), err.getvalue()
 
 
 class CliTest(ProjectCase):

@@ -280,38 +280,38 @@ class RealisticTest(AbstractCase):
         preamble = (
             "\\documentclass[acmsmall]{acmart}\n"
             "\\usepackage{xspace}\n"
-            "\\newcommand{\\sys}{\\textsc{Spot}\\xspace}\n"
+            "\\newcommand{\\sys}{\\textsc{Dijon}\\xspace}\n"
             "\\newcommand{\\eg}{e.g.,\\xspace}\n"
             "\\newif\\ifrevision\\revisiontrue\n"
             "\\newcommand{\\rev}[1]{\\ifrevision{\\color{blue}#1}"
             "\\else#1\\fi}\n"
             "\\newcommand{\\fixme}[1]{\\textcolor{red}{FIXME: #1}}\n")
         text = (
-            "Location proofs let users prove where they were~\\cite{a,b}.\n"
-            "We present \\sys, a system that verifies claims with\n"
-            "\\emph{witnesses}---nearby devices---\\rev{without trusted\n"
-            "infrastructure}.%\n"
+            "Mustard watches offer an integrated approach to time and\n"
+            "food~\\cite{a,b}. We present \\sys, a watch that serves mustard\n"
+            "from its \\emph{crown}---on demand---\\rev{without a separate\n"
+            "jar}.%\n"
             "\\fixme{too long?}\n"
-            "\\sys costs $O(n)$ messages for $n$ witnesses and works in\n"
-            "caf\\'es and ``smart'' buildings (\\eg offices).\n"
+            "\\sys needs $O(n)$ turns for $n$ sausages and works in\n"
+            "caf\\'es and ``smart'' kitchens (\\eg bistros).\n"
             "\n"
             "% Results:\n"
-            "In a deployment with 50 users, \\sys reached 95\\% accuracy\n"
-            "within 10~m; see \\url{https://example.org/spot}.\n")
+            "In a trial with 50 diners, \\sys kept 95\\% of its mustard\n"
+            "fresh for 10~days; see \\url{https://example.org/dijon}.\n")
         result = self.abstract(text, cfg=Config(notes=["fixme"]),
                                preamble=preamble)
         self.assertEqual(result.text, (
-            "Location proofs let users prove where they were. We present "
-            "Spot, a system that verifies claims with witnesses—nearby "
-            "devices—without trusted infrastructure. Spot costs O(n) "
-            "messages for n witnesses and works in cafés and “smart” "
-            "buildings (e.g., offices).\n\n"
-            "In a deployment with 50 users, Spot reached 95% accuracy within "
-            "10 m; see https://example.org/spot."))
+            "Mustard watches offer an integrated approach to time and food. "
+            "We present Dijon, a watch that serves mustard from its "
+            "crown—on demand—without a separate jar. Dijon needs O(n) turns "
+            "for n sausages and works in cafés and “smart” kitchens (e.g., "
+            "bistros).\n\n"
+            "In a trial with 50 diners, Dijon kept 95% of its mustard fresh "
+            "for 10 days; see https://example.org/dijon."))
         self.assertEqual(result.warnings, [
             "\\cite: dropped the citation; check the text around it",
-            FORMATTING + "\\textsc{Spot}, \\emph{witnesses}, $O(n)$, $n$"])
-        self.assertEqual(result.words(), 52)
+            FORMATTING + "\\textsc{Dijon}, \\emph{crown}, $O(n)$, $n$"])
+        self.assertEqual(result.words(), 59)
 
 
 if __name__ == "__main__":

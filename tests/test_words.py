@@ -157,8 +157,8 @@ class TeXcountComparisonTest(ProjectCase):
     def test_front_matter_is_not_counted(self):
         main = self.project({"main.tex": (
             "\\begin{document}\n\\begin{abstract}\nOne two.\n\\end{abstract}\n"
-            "\\ccsdesc[500]{Human-centered computing~Ubiquitous computing}\n"
-            "\\keywords{location privacy, sensing}\n"
+            "\\ccsdesc[500]{Hardware~Emerging technologies}\n"
+            "\\keywords{mustard, watches, condiments}\n"
             "\\received{20 February 2007}\n"
             "\\received[revised]{12 March 2009}\n"
             "\\begin{teaserfigure}\n\\caption{Teaser words}\n"

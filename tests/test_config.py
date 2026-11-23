@@ -45,6 +45,14 @@ class FileTest(ProjectCase):
         self.assertEqual(cfg.start, [r"\maketitle"])
         self.assertFalse(cfg.footnotes)
 
+    def test_diff_section(self):
+        cfg = self.load('[diff]\nnot_in_document = ["response.tex"]\n'
+                        'unmarked = ["figures/*.tex"]\n')
+        self.assertEqual(cfg.diff_not_in_document, ["response.tex"])
+        self.assertEqual(cfg.diff_unmarked, ["figures/*.tex"])
+        with self.assertRaisesRegex(ConfigError, "diff.unmarked must be"):
+            self.load('[diff]\nunmarked = "figures/*.tex"\n')
+
     def test_unknown_key(self):
         with self.assertRaisesRegex(ConfigError, "unknown key"):
             self.load('[macros]\ncomments = ["fixme"]\n')
