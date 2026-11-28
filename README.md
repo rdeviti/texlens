@@ -483,7 +483,8 @@ LaTeX does.
   are keywords and ACM's classification concepts (`\ccsdesc`) and dates
   (`\received`), even when they come after the abstract; ACM's teaser figure
   counts as a figure. The first line of the output shows the markers that
-  texlens used.
+  texlens used. texlens warns when a marker comes right after `\\`, as in
+  `x\\appendix`, which LaTeX reads as a line break and the word "appendix".
 - **Counted.** The words in the text, including footnotes, and in headings.
   As in TeXcount, the title of the abstract counts as a heading word, and a
   URL counts as one word if the preamble loads hyperref or url.

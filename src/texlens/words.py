@@ -139,24 +139,38 @@ def preamble_settings(doc: Document) -> list[str]:
 
 
 def counted_range(doc: Document, cfg: Config):
-    """(start, stop, start marker, stop marker) of the counted text."""
+    """(start, stop, start marker, stop marker, warnings) of the counted
+    text."""
+    warnings: list[str] = []
     begin = doc.begin_document()  # (0, 0) if there is no \begin{document}
-    start, start_marker = _find(doc, cfg.start, begin) or (
-        begin, r"\begin{document}" if begin != (0, 0) else "start of file")
-    stop, stop_marker = _find(doc, cfg.stop, start) or (
-        (len(doc.lines), 0), "end of file")
-    return start, stop, start_marker, stop_marker
+    first = r"\begin{document}" if begin != (0, 0) else "start of file"
+    start, start_marker = (_find(doc, cfg.start, begin, "starts", warnings)
+                           or (begin, first))
+    stop, stop_marker = (_find(doc, cfg.stop, start, "stops", warnings)
+                         or ((len(doc.lines), 0), "end of file"))
+    return start, stop, start_marker, stop_marker, warnings
 
 
-def _find(doc: Document, markers, start):
+def _find(doc: Document, markers, start, what: str, warnings: list[str]):
     """(position, marker) of the first of `markers` in code from `start` on,
-    or None. If several markers start there, the longest one."""
+    or None. If several markers start there, the longest one. Warns when
+    LaTeX reads the marker as text, as x\\\\appendix: a line break, and then
+    the word "appendix"."""
     pos = doc.find(markers, start)
     if pos is None:
         return None
-    code = split_comment(doc.lines[pos[0]].text)[0][pos[1]:]
-    return pos, max((m for m in markers if code.startswith(m)), key=len,
-                    default=markers[0])
+    line = doc.lines[pos[0]]
+    code = split_comment(line.text)[0]
+    marker = max((m for m in markers if code.startswith(m, pos[1])),
+                 key=len, default=markers[0])
+    before = code[:pos[1]]
+    backslashes = len(before) - len(before.rstrip("\\"))
+    if marker.startswith("\\") and backslashes % 2:  # its \ ends a \\
+        warnings.append(
+            f"{line.file}:{line.lineno}: texlens {what} counting at "
+            f"{marker}, but there it follows \\\\, so LaTeX reads a line "
+            f"break and then text")
+    return pos, marker
 
 
 def ignore_warnings(lines: list[Line]) -> tuple[list[str], bool]:
@@ -205,18 +219,19 @@ def _prose_words(text: str) -> int:
 def flatten(doc: Document, cfg: Config):
     """The text for TeXcount: settings from the preamble, the rules for the
     paper's macros, and the counted range of the compiled text. Returns it
-    with the warnings about %TC:ignore regions and the range's markers."""
-    start, stop, start_marker, stop_marker = counted_range(doc, cfg)
+    with warnings (about the range's markers and %TC:ignore regions) and
+    the range's markers."""
+    start, stop, start_marker, stop_marker, warnings = counted_range(doc, cfg)
     lines = doc.slice(start, stop)
     body = [line.text if line.opaque else empty_inline_verbatim(line.text)
             for line in lines]
-    warnings, ignoring = ignore_warnings(lines)
+    ignored, ignoring = ignore_warnings(lines)
     if ignoring:  # e.g. a %TC:ignore just before \bibliography
         body.append("%TC:endignore")
     text = "\n".join(preamble_settings(doc) + rules(cfg)
                      + [r"\begin{document}"] + body
                      + [r"\end{document}", ""])
-    return text, warnings, start_marker, stop_marker
+    return text, warnings + ignored, start_marker, stop_marker
 
 
 _FIELDS = {
@@ -234,7 +249,7 @@ def count_words(doc: Document, cfg: Config, texcount: str | None = None,
         raise FileExistsError(f"{keep} is a file of the paper; save the "
                               f"flattened text under another name")
     command = texcount_command(texcount)
-    text, ignored, start_marker, stop_marker = flatten(doc, cfg)
+    text, text_warnings, start_marker, stop_marker = flatten(doc, cfg)
     if keep is not None:
         Path(keep).write_text(text, encoding="utf-8")
     with tempfile.TemporaryDirectory() as tmp:
@@ -250,7 +265,7 @@ def count_words(doc: Document, cfg: Config, texcount: str | None = None,
     found = {label.strip(): value
              for label, value in re.findall(r"^(.+?): (\d+)\s*$", out, re.M)}
     counts = {key: int(found.get(label, 0)) for label, key in _FIELDS.items()}
-    warnings = doc.warnings + ignored
+    warnings = doc.warnings + text_warnings
     errors = re.search(r"\(errors:(\d+)\)", out)
     if errors:
         details = [line.strip() for line in out.splitlines()

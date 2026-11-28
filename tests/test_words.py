@@ -76,6 +76,21 @@ class FlattenTest(ProjectCase):
         text, *_ = flatten(load(main), Config())
         self.assertIn("%TC:endignore\n\\end{document}", text)
 
+    def test_marker_after_a_line_break(self):
+        # x\\appendix is a line break and the word "appendix"; \\\appendix
+        # is a line break and \appendix.
+        for line, warnings in [
+                ("B x\\\\appendix C", [
+                    "main.tex:5: texlens stops counting at \\appendix, but "
+                    "there it follows \\\\, so LaTeX reads a line break and "
+                    "then text"]),
+                ("B \\\\\\appendix C", [])]:
+            main = self.project({"main.tex": (
+                "\\begin{document}\n\\begin{abstract}\nA\n\\end{abstract}\n"
+                + line + "\n\\end{document}\n")})
+            _, found, _, stop = flatten(load(main), Config())
+            self.assertEqual((stop, found), ("\\appendix", warnings))
+
     def test_ignore_warning(self):
         lines = [Line(t, "f.tex", i) for i, t in enumerate([
             "%TC:ignore",
