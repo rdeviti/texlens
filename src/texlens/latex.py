@@ -162,6 +162,42 @@ def definitions(text: str) -> list[Definition]:
     return out
 
 
+@dataclass
+class Theorem:
+    env: str      # the environment, as in \begin{lemma}
+    name: str     # what LaTeX prints before the number, such as "Lemma"
+    counter: str  # the counter that numbers it: its own, or a shared one
+    within: str   # the counter that resets it, such as "section", or ""
+    numbered: bool
+
+
+_NEWTHEOREM = re.compile(r"\\\\|\\newtheorem(?![A-Za-z@])\s*(\*?)")
+
+
+def newtheorems(text: str) -> list[Theorem]:
+    """The theorem-like environments that `text` defines with
+    \\newtheorem{env}[counter]{Name}[within] (or \\newtheorem*)."""
+    braces = match_braces(text)
+    out = []
+    for m in _NEWTHEOREM.finditer(text):
+        env = None if m.group(0) == "\\\\" else read_group(text, m.end(), "{",
+                                                           braces)
+        if env is None:
+            continue
+        i, counter, within = env[1], "", ""
+        if shared := read_group(text, i, "[", braces):
+            counter, i = shared[0].strip(), shared[1]
+        name = read_group(text, i, "{", braces)
+        if name is None:
+            continue
+        if not counter and (reset := read_group(text, name[1], "[", braces)):
+            within = reset[0].strip()
+        out.append(Theorem(env[0].strip(), name[0].strip(),
+                           counter or env[0].strip(), within,
+                           not m.group(1)))
+    return out
+
+
 def _xparse_arguments(spec: str) -> tuple[int, int]:
     """(mandatory, optional) arguments of an xparse argument specification,
     such as "O{default} m"."""
@@ -211,6 +247,11 @@ _HEADING = re.compile(r"\\\\|\\(chapter|section|subsection|subsubsection)"
 class Heading:
     pos: int
     label: str  # the number and the title, such as "2.1 Method"
+    level: int | None = None  # as in LEVELS; None for the abstract's ends
+    number: str = ""  # such as "2.1" or "A"; "" for starred headings
+    title: str = ""  # the title as written
+    short: str = ""  # the short title, as in \section[short]{title}
+    end: int = 0  # the position after the title
 
 
 def headings(code: CodeText, simple: dict[str, str] | None = None
@@ -219,6 +260,9 @@ def headings(code: CodeText, simple: dict[str, str] | None = None
     Abstract boundaries are included as pseudo-headings."""
     text = code.masked
     braces = match_braces(text)
+
+    def written(group) -> str:  # the content of a group, not masked
+        return code.text[group[1] - 1 - len(group[0]):group[1] - 1]
     # A \chapter after an even number of backslashes (\\chapter is text).
     top = 0 if re.search(r"(?<!\\)(?:\\\\)*\\chapter(?![A-Za-z@])\*?\s*[\[{]",
                          text) else 1
@@ -239,16 +283,18 @@ def headings(code: CodeText, simple: dict[str, str] | None = None
         group = read_group(text, i, "{", braces)
         if group is None or level < top:
             continue
-        end = group[1]
-        label = plain(code.text[end - 1 - len(group[0]):end - 1], simple)
+        title, number = written(group), ""
+        label = plain(title, simple)
         if not m.group(2):
             counters[level] += 1
             counters[level + 1:] = [0] * (len(LEVELS) - 1 - level)
             parts = [str(n) for n in counters[top:level + 1]]
             if appendix:
                 parts[0] = _letter(counters[top])
-            label = f"{'.'.join(parts)} {label}".strip()
-        out.append(Heading(m.start(), label))
+            number = ".".join(parts)
+            label = f"{number} {label}".strip()
+        out.append(Heading(m.start(), label, level, number, title,
+                           written(short) if short else "", group[1]))
     return out
 
 

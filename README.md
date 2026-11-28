@@ -20,6 +20,9 @@ Then, texlens can:
 - **print the abstract as plain text** (`texlens abstract`), with your macros
   expanded and without notes, citations, or formatting, ready to paste into a
   submission form;
+- **write the whole paper as plain text** (`texlens text`), one `.txt` file
+  per chapter, with the numbers of references and citations as the PDF shows
+  them;
 - **list your macros** (`texlens macros`) and whether they are counted or not;
 - **build a PDF of the changes** since a git commit (`texlens diff`), with
   the new text in red, for example to show reviewers what a revision
@@ -31,7 +34,9 @@ Then, texlens can:
 > also runs locally; it generates a temporary copy of the counted text and
 > deletes it right after (`--keep FILE` saves a copy if you choose to do so).
 > `texlens diff` works on temporary copies that it takes from git, and
-> deletes them after writing the PDF (`--keep` keeps them).
+> deletes them after writing the PDF (`--keep` keeps them). `texlens text`
+> writes its `.txt` files to a folder of its own, and never over a file of
+> your paper.
 
 ## Why
 
@@ -94,7 +99,8 @@ or `texlens words ~/papers/draft`.
 
 In the same way, run `texlens notes` to list the notes to coauthors,
 `texlens changes` for the revised passages, `texlens abstract` for the
-abstract, and `texlens macros` for your macros. If your paper is in git,
+abstract, `texlens text` for the whole text, and `texlens macros` for your
+macros. If your paper is in git,
 `texlens diff HEAD~3` builds a PDF with the changes of the last three commits
 in red.
 Since most papers define custom macros (e.g., `\fixme{...}` for notes),
@@ -117,7 +123,11 @@ you can describe them with options or in a
    `\abstract{...}`) to plain text: it expands the macros that your preamble
    defines, keeps the text of formatting commands and changes, and drops
    notes, citations, and labels.
-5. For `diff`, it takes two versions of the paper from git, compares the
+5. For `text`, it converts the whole document in the same way, chapter by
+   chapter, but keeps its structure (headings, paragraphs, lists, formulas,
+   captions, and footnotes) and prints references and citations with the
+   numbers that LaTeX wrote to the `.aux` file of the compiled paper.
+6. For `diff`, it takes two versions of the paper from git, compares the
    text that reaches the PDF paragraph by paragraph with latexdiff, and
    compiles the new version with the changes in red.
 
@@ -302,6 +312,105 @@ texlens also warns:
 The counts of words and characters go to the error output, as the warnings
 do, so `texlens abstract | pbcopy` on macOS copies only the abstract.
 
+### Write the paper as plain text: `texlens text`
+
+To read your paper without LaTeX markup, to paste a chapter into a grammar
+checker, or to give it to a tool that wants plain text, `texlens text`
+writes the whole document to `.txt` files: one per chapter, named after its
+number and title, plus `0-front-matter.txt` for the text before the first
+chapter (the title page and the abstract). For a book with chapters:
+
+```console
+$ texlens text snails.tex
+snails_text/0-front-matter.txt: 412 words
+snails_text/acknowledgments.txt: 160 words
+snails_text/1-introduction.txt: 5210 words
+snails_text/2-garden-snails.txt: 9874 words
+snails_text/A-proofs.txt: 2301 words
+```
+
+A chapter without a number (`\chapter*`, or a `\chapter` in a book's front
+or back matter) is named after its title alone, and an appendix after its
+letter. A paper without chapters, such as the example paper, gives a single
+file, named after the main file:
+
+```console
+$ texlens text --note fixme --change rev
+warning: main.aux not found: compile the paper (or point --aux to its .aux file) to get the numbers of references and citations; texlens prints ?? and [?] instead
+main_text/main.txt: 49 words
+```
+
+`main_text/main.txt` starts with:
+
+```text
+Abstract
+
+Alpha beta gamma. We present Foo, a tiny paper—for “testing”.
+
+1 Intro
+
+One two Foo three. four five See ??. six Footnote (Footnote: seven eight).
+```
+
+The `??` stands for the number that LaTeX prints for `\cref{sec:intro}`:
+texlens takes such numbers from the `.aux` file that LaTeX writes when it
+compiles the paper. Once the paper is compiled, the line reads
+`See section 1.`, as in the PDF.
+
+In the text files:
+
+- **Headings** are on lines of their own, with their numbers, as in
+  `2.1 Setup`, and blank lines separate paragraphs.
+- **Lists** have one item per line, starting with `- ` or `1. ` (`(a) ` and
+  `i. ` in nested lists), indented by level.
+- **Formulas** in display, as in `\begin{equation}` or `\begin{align}`, are
+  on lines of their own, one per row, with the number of their label:
+  `E = mc² (3)`. As in the abstract, texlens writes simple math as text, and
+  keeps other math as LaTeX, with a warning:
+  `\[v_i = \frac{d_i}{t_i}\] (1.2)`.
+- **Figures and tables** are left out, but their captions are kept as
+  paragraphs, as in `Figure 1.1: A shell.`, followed by the captions of
+  their subfigures, as in `(a) A spiral.`
+- **Footnotes** are kept where their mark is, as in
+  `slowly (Footnote: Mostly at night.)`.
+- **Theorems and proofs** start with their name and number, as in
+  `Lemma 2.1 (Shells).`
+- **References and citations** print what the PDF shows: `\ref` the number,
+  `\eqref` the number in parentheses, `\pageref` the page, `\cite` and
+  natbib's `\citep` the labels in brackets, as in `[2, 5]`, and natbib's
+  `\citet` the authors and the label. `\autoref`, and cleveref's `\cref`
+  and `\Cref`, add the name of what they refer to, as hyperref and cleveref
+  name it: `section 2`, or `Section 2` with cleveref's `capitalise` option,
+  or as your preamble sets with `\crefname` or
+  `\renewcommand{\sectionautorefname}{...}`.
+- **Left out**, as in the abstract: hidden text, notes, labels, and
+  formatting; also the bibliography, the table of contents, the content of
+  tables and pictures (`tabular`, `tikzpicture`), and code.
+
+The numbers come from the `.aux` file next to the main file (`main.aux` for
+`main.tex`), and from the `.aux` files of the chapters that it includes with
+`\include`. If LaTeX writes it elsewhere, as with `latexmk -outdir=build`,
+pass it with `--aux build/main.aux`. The numbers of headings come from the
+table of contents in the `.aux` file too, so that a chapter in a book's
+front matter has no number, as in the PDF. Without a `.aux` file, texlens
+numbers headings and captions itself, as the standard classes do, while
+references print `??` and citations `[?]`, as LaTeX does before its first
+run. texlens warns:
+
+- when there is no `.aux` file;
+- when the `.aux` file is older than a file of the paper, so that the
+  numbers may be out of date: compile the paper again;
+- about labels and citations that the `.aux` file lacks, which print `??`
+  and `[?]`;
+- when the paper uses biblatex, which keeps the labels of citations
+  elsewhere: its citations print `[?]`.
+
+The files go to the folder `MAIN_text` in the current directory
+(`main_text` for `main.tex`), or to the folder given with `--output-dir DIR`.
+texlens replaces the files that it wrote before, but never a file of the
+paper. It prints the name and the number of words of each file on the error
+output, or, with `--json`, as JSON.
+
 ### Show what changed: `texlens diff`
 
 For a revision, reviewers and coauthors often want to see what changed since
@@ -440,6 +549,8 @@ each command.
 | `--texcount CMD` | — | Only for `words`: run TeXcount with CMD, as in `--texcount "perl /path/to/texcount.pl"`. By default, texlens uses the `TEXLENS_TEXCOUNT` environment variable, or `texcount`. |
 | `--keep FILE` | — | Only for `words`: save the text that texlens gives TeXcount, to check what is counted. |
 | `--full`, `--summary` | — | Only for `notes` and `changes`: print the texts in full, or only the totals per section. |
+| `--output-dir DIR` | — | Only for `text`: the folder for the `.txt` files, instead of `MAIN_text` in the current directory. |
+| `--aux FILE` | — | Only for `text`: the `.aux` file of the compiled paper, instead of `MAIN.aux` next to the main file; for example, `build/main.aux` with `latexmk -outdir=build`. |
 | `--show-deletions` | — | Only for `diff`: print deleted text in red and struck through, instead of leaving it out. |
 | `-o FILE`, `--output FILE` | — | Only for `diff`: the PDF to write, instead of `MAIN_revision_BASE_DDMM.pdf` in the current directory. |
 | `--keep` | — | Only for `diff`: keep the temporary directory with both versions and the marked files, and print its path. |
@@ -522,7 +633,15 @@ For everything else, TeXcount's own rules apply.
   the standard classes do. If your class or preamble numbers them differently
   (for example, IEEEtran uses Roman numerals, and `\setcounter{section}{...}`
   changes the count), these numbers can differ from those in the PDF. File
-  names and line numbers are always exact.
+  names and line numbers are always exact. `texlens text` takes the numbers
+  from the `.aux` file instead, if there is one.
+- **Plain text.** `texlens text` prints citations as numbers, as `[1]`, also
+  with author-year styles, and lists references one by one, as
+  `sections 1, 2 and 3` where cleveref prints `sections 1 to 3`. It numbers
+  only the formulas that have a label, and only with a `.aux` file. A
+  heading that one of your macros prints, as with
+  `\newcommand{\mychapter}[1]{\chapter{#1}}`, is not numbered and does not
+  start a file.
 
 ## Testing
 
@@ -555,6 +674,15 @@ The tests cover:
   macros that never stop; notes, changes, citations, and references;
   formatting and its warning; accents, special characters, and math; lines
   joined by comments and paragraphs; broken LaTeX; and a realistic abstract;
+- **the plain text of the paper:** reading `.aux` files (hyperref and
+  cleveref fields, natbib citations, the `.aux` files of included chapters,
+  and biblatex); references and citations as LaTeX, hyperref, cleveref, and
+  natbib print them; headings, lists, display math, floats and their
+  captions, theorems, footnotes, and the title page; chapters, appendices,
+  parts, and front matter, numbered from the table of contents; missing and
+  out-of-date `.aux` files; file names, and never overwriting the paper's
+  files; and, with LaTeX, a paper compiled with latexmk, whose numbers must
+  match the PDF;
 - **the command line:** the output of each command, `--summary` and
   `--json`, warnings, and errors such as a missing main file or a missing
   TeXcount;

@@ -1,14 +1,21 @@
-"""Plain text from LaTeX, such as an abstract to paste into a submission
-form."""
+"""Plain text from LaTeX: the abstract, to paste into a submission form, or
+the whole document, chapter by chapter."""
 
 from __future__ import annotations
 
+import bisect
+import datetime
+import errno
+import os
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 
+from .auxfile import References, newest_source, read_aux
 from .config import Config, macro_spec
-from .latex import MACRO_NAME, definitions, read_group, skip_spaces
+from .latex import (LEVELS, MACRO_NAME, definitions, find_calls, headings,
+                    newtheorems, read_group, skip_spaces)
 from .source import CodeText, Document, split_comment
 from .words import BUILTIN_IGNORE
 
@@ -123,10 +130,80 @@ SUBSCRIPTS = dict(zip("0123456789+-=()", "₀₁₂₃₄₅₆₇₈₉₊₋�
 
 _CONTROL_WORD = re.compile(r"\\([A-Za-z@]+)(\*?)")
 _PUNCTUATION = re.compile(r"---?|``?|''?|~")  # the keys of PUNCTUATION
+# Characters that convert() copies as they are: not \, braces, $, the start
+# of PUNCTUATION, or a newline.
+_PLAIN = re.compile(r"[^\\{}$`'~\n-]+")
 _UNEVALUATED_IFS = {"if", "ifx", "ifnum", "ifdim", "ifcat", "ifodd",
                     "ifcase", "ifmmode", "ifvmode", "ifhmode", "ifinner",
                     "ifdefined", "ifcsname"}
 _PARAGRAPH = "\x00"  # marks \par in converted text
+
+# The whole document (texlens text) keeps its structure, with these marks
+# in converted text besides _PARAGRAPH.
+_LINE = "\x01"    # a line break, as before a list item
+_INDENT = "\x02"  # a level of indentation, at the start of a line
+_BLANK = re.compile(r"\n[ \t]*\n\s*")  # a blank line, which ends a paragraph
+# Macros that print nothing in the body, besides those in DROPPED.
+BODY_DROPPED = {
+    "addcontentsline": 3, "addtocontents": 2, "markboth": 2, "markright": 1,
+    "thispagestyle": 1, "pagestyle": 1, "pagenumbering": 1,
+    "printbibliography": 0, "addbibresource": 1, "graphicspath": 1,
+    "hypersetup": 1, "definecolor": 3, "addtocounter": 2, "stepcounter": 1,
+    "refstepcounter": 1, "numberwithin": 2, "captionsetup": 1, "setlist": 1,
+    "crefname": 3, "Crefname": 3, "theoremstyle": 1, "frontmatter": 0,
+    "mainmatter": 0, "backmatter": 0, "appendix": 0, "appendixpage": 0,
+    "addappheadtotoc": 0, "tableofcontents": 0, "listoffigures": 0,
+    "listoftables": 0, "printindex": 0, "printglossaries": 0,
+    "cleardoublepage": 0, "FloatBarrier": 0, "vfill": 0, "null": 0,
+    "qed": 0, "qedhere": 0, "makeatletter": 0, "makeatother": 0,
+    "ccsdesc": 1, "received": 1, "affiliation": 1, "email": 1, "orcid": 1,
+    "authornote": 1, "authornotemark": 0, "linenumbers": 0, "date": 1,
+    "nolinenumbers": 0, "phantomsection": 0, "doublespacing": 0,
+    "onehalfspacing": 0, "singlespacing": 0, "raggedbottom": 0,
+    "flushbottom": 0,
+}
+# Floats, by the name that their captions print, as in "Figure 1: ...",
+# and the list in the .aux file that numbers their captions.
+FLOATS = {
+    **dict.fromkeys(("figure", "figure*", "wrapfigure", "SCfigure",
+                     "sidewaysfigure", "teaserfigure", "marginfigure"),
+                    "figure"),
+    **dict.fromkeys(("table", "table*", "wraptable", "SCtable",
+                     "sidewaystable", "margintable", "longtable"), "table"),
+    "algorithm": "algorithm", "algorithm*": "algorithm",
+}
+FLOAT_NAMES = {"figure": ("figurename", "Figure"),
+               "table": ("tablename", "Table"),
+               "algorithm": ("algorithmname", "Algorithm")}
+FLOAT_LISTS = {"figure": "lof", "table": "lot", "algorithm": "loa"}
+# Display math, and the environments whose rows (ended by \\) are
+# separate formulas.
+DISPLAY_MATH = {"equation", "equation*", "displaymath", "align", "align*",
+                "alignat", "alignat*", "flalign", "flalign*", "gather",
+                "gather*", "multline", "multline*", "eqnarray", "eqnarray*",
+                "dmath", "dmath*"}
+_ROWS = {"align", "alignat", "flalign", "gather", "eqnarray"}
+LISTS = {"itemize": "itemize", "enumerate": "enumerate",
+         "description": "description", "compactitem": "itemize",
+         "compactenum": "enumerate", "compactdesc": "description",
+         "asparaitem": "itemize", "asparaenum": "enumerate",
+         "itemize*": "itemize", "enumerate*": "enumerate",
+         "description*": "description", "list": "itemize"}
+# Environments that are left out with their content (not text), and those
+# that are paragraphs of their own.
+SKIPPED = {"thebibliography", "tabular", "tabular*", "tabularx", "tabulary",
+           "tikzpicture", "picture", "algorithmic", "algorithmic*", "CCSXML"}
+BLOCKS = {"center", "flushleft", "flushright", "quote", "quotation",
+          "verse", "minipage", "titlepage", "multicols", "multicols*"}
+# Mandatory arguments of environments that are not text, as in
+# \begin{minipage}{0.5\textwidth}.
+ENV_ARGS = {"minipage": 1, "multicols": 1, "multicols*": 1, "list": 2,
+            "otherlanguage": 1, "otherlanguage*": 1, "spacing": 1}
+# Environments that print a heading.
+HEADED = {"abstract": ("abstractname", "Abstract"),
+          "acks": ("acksname", "Acknowledgments")}
+_MONTHS = ("January", "February", "March", "April", "May", "June", "July",
+           "August", "September", "October", "November", "December")
 
 
 @dataclass
@@ -138,6 +215,18 @@ class _Context:
     warnings: dict[str, str] = field(default_factory=dict)  # key -> message
     formatting: list[str] = field(default_factory=list)
     expansions: int = 10000  # at most this many macro expansions
+    # The whole document (texlens text):
+    body: bool = False  # keep the structure: headings, lists, captions...
+    refs: References | None = None
+    lists: list[list] = field(default_factory=list)  # open: [kind, items]
+    theorems: dict = field(default_factory=dict)  # env -> Theorem
+    counters: dict[str, int] = field(default_factory=dict)  # counted here
+    numbers: dict[str, str] = field(default_factory=dict)  # of headings
+    captions: dict[str, list] = field(default_factory=dict)  # from the .aux
+    floats: dict[str, int] = field(default_factory=dict)  # captions so far
+    title: str | None = None  # for \maketitle
+    authors: list[str] = field(default_factory=list)
+    cited: bool = False
 
     def warn(self, key: str, message: str):
         self.warnings.setdefault(key, message)
@@ -199,7 +288,10 @@ def convert(text: str, ctx: _Context, depth: int = 0) -> str:
     out, i = [], 0
     while i < len(text):
         c = text[i]
-        if c == "\\":  # a control word, or a control symbol such as \%
+        if p := _PLAIN.match(text, i):
+            out.append(p.group())
+            i = p.end()
+        elif c == "\\":  # a control word, or a control symbol such as \%
             m = _CONTROL_WORD.match(text, i)
             i = (_macro(text, m, out, ctx, depth) if m
                  else _control_symbol(text, i, out, ctx, depth))
@@ -213,6 +305,9 @@ def convert(text: str, ctx: _Context, depth: int = 0) -> str:
         elif p := _PUNCTUATION.match(text, i):
             out.append(PUNCTUATION[p[0]])
             i = p.end()
+        elif ctx.body and (blank := _BLANK.match(text, i)):
+            out.append(_PARAGRAPH)
+            i = blank.end()
         else:
             out.append(c)
             i += 1
@@ -233,7 +328,10 @@ def _control_symbol(text, i, out, ctx, depth) -> int:
         end = text.find(close, i + 2)
         if end < 0:
             return i + 2
-        out.append(_math(text[i + 2:end], text[i:end + 2], ctx))
+        if symbol == "[" and ctx.body:
+            _display_rows([text[i + 2:end]], False, False, out, ctx)
+        else:
+            out.append(_math(text[i + 2:end], text[i:end + 2], ctx))
         return end + 2
     if symbol in ACCENTS:
         return _accent(text, i + 2, symbol, out, ctx, depth)
@@ -257,7 +355,10 @@ def _dollar_math(text, i, out, ctx) -> int:
     if end < 0:
         out.append("$")
         return i + 1
-    out.append(_math(text[start:end], text[i:end + len(delimiter)], ctx))
+    if delimiter == "$$" and ctx.body:
+        _display_rows([text[start:end]], False, False, out, ctx)
+    else:
+        out.append(_math(text[start:end], text[i:end + len(delimiter)], ctx))
     return end + len(delimiter)
 
 
@@ -376,7 +477,9 @@ def _macro(text, m, out, ctx, depth) -> int:
         out.append(rest)
         ctx.formatted(f"{{\\{name} {_short(rest)}}}")
         return len(text)
-    if name in REFERENCES:
+    if ctx.body:  # references and citations print what LaTeX prints
+        pass
+    elif name in REFERENCES:
         ctx.warn(name, f"\\{name}: dropped, but LaTeX prints a reference "
                  "there; edit the text around it")
     elif name in CITATIONS:
@@ -390,8 +493,12 @@ def _macro(text, m, out, ctx, depth) -> int:
         _, args, i = _arguments(text, i, 1, optional=-1)
         out.append(convert(args[0], ctx, depth + 1) if args else "")
         return i
+    if ctx.body and name in _STRUCTURE:  # before the paper's own versions
+        return _STRUCTURE[name](text, m, out, ctx, depth)
     if name in ctx.macros:
         return _expand(text, m, out, ctx, depth)
+    if ctx.body and name in _BODY:
+        return _BODY[name](text, m, out, ctx, depth)
     if name.startswith("if") or name in ARGUMENT_IFS:
         return _conditional(text, m, out, ctx, depth)
     if name in SYMBOLS:
@@ -434,6 +541,9 @@ def _macro(text, m, out, ctx, depth) -> int:
         if name in EMPHASIS and content.strip():
             ctx.formatted(f"\\{name}{{{_short(content)}}}")
         return i
+    if ctx.body and (switch := re.fullmatch(r"(.+)(?:true|false)", name)) \
+            and "if" + switch.group(1) in ctx.switches:
+        return i  # as in \drafttrue, which texlens has evaluated
     j = skip_spaces(text, i)
     if j < len(text) and text[j] in "{[":
         _, args, k = _arguments(text, j, 1, optional=-1)
@@ -448,11 +558,483 @@ def _macro(text, m, out, ctx, depth) -> int:
     return i
 
 
-def _tidy(text: str) -> str:
+def _tidy(text: str, body: bool = False) -> str:
     text = re.sub(r"\s+", " ", text).strip()
-    # Spaces left by a dropped \cite, but not the one before an ellipsis.
-    text = re.sub(r" +(?!\.\.\.)([.,;:!?)\]])", r"\1", text)
+    # Spaces left by a dropped \cite, but not the one before an ellipsis
+    # (nor, in the body, the one before the ? of a missing reference).
+    text = re.sub(r" +(?!\.\.\.)([.,;:!)\]])" if body
+                  else r" +(?!\.\.\.)([.,;:!?)\]])", r"\1", text)
     return re.sub(r"([(\[]) +", r"\1", text)
+
+
+def _flat(text: str) -> str:
+    """Converted text on one line, as for a caption or a footnote."""
+    return _tidy(re.sub(f"[{_PARAGRAPH}{_LINE}{_INDENT}]", " ", text), True)
+
+
+def _layout(text: str) -> str:
+    """Converted text with its marks of paragraphs, lines, and indentation
+    as plain text: blank lines between paragraphs."""
+    paragraphs = []
+    for block in text.split(_PARAGRAPH):
+        lines = []
+        for line in block.split(_LINE):
+            level = len(line) - len(line.lstrip(_INDENT))
+            line = _tidy(line.replace(_INDENT, ""), True)
+            if line:
+                lines.append("  " * level + line)
+        if lines:
+            paragraphs.append("\n".join(lines))
+    return "\n\n".join(paragraphs)
+
+
+def _text(source: str, ctx: _Context, depth: int) -> str:
+    """The converted text of an argument, on one line."""
+    return _flat(convert(source, ctx, depth + 1))
+
+
+def _name(ctx: _Context, macro: str, default: str) -> str:
+    """What a name macro such as \\figurename prints: the paper's own
+    version, if it defines one, else the default."""
+    d = ctx.macros.get(macro)
+    if d is not None and not d.args:
+        return _text(d.body, ctx, 0) or default
+    return default
+
+
+def _alph(n: int) -> str:
+    s = ""
+    while n > 0:
+        n, r = divmod(n - 1, 26)
+        s = chr(ord("a") + r) + s
+    return s
+
+
+def _roman(n: int) -> str:
+    out = ""
+    for value, digits in ((1000, "m"), (900, "cm"), (500, "d"), (400, "cd"),
+                          (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
+                          (10, "x"), (9, "ix"), (5, "v"), (4, "iv"),
+                          (1, "i")):
+        while n >= value:
+            out, n = out + digits, n - value
+    return out
+
+
+def _split_top(text: str, pattern: str) -> list[str]:
+    """`text` split at the matches of `pattern` outside braces and
+    environments, as rows at \\\\."""
+    token = re.compile("(" + pattern + r")|\\(begin|end)\s*\{[^{}]*\}"
+                       r"|\\.|[{}]", re.S)
+    parts, start, level = [], 0, 0
+    for m in token.finditer(text):
+        if m.group(1) is not None:
+            if level == 0:
+                parts.append(text[start:m.start()])
+                start = m.end()
+        elif m.group(0) == "{" or m.group(2) == "begin":
+            level += 1
+        elif m.group(0) == "}" or m.group(2) == "end":
+            level -= 1
+    return parts + [text[start:]]
+
+
+def _env_end(text: str, i: int, env: str):
+    """(start, end) of the \\end{env} that closes an environment whose
+    content starts at `i`, or None."""
+    level = 1
+    pattern = re.compile(r"\\\\|\\(begin|end)\s*\{" + re.escape(env) + r"\}")
+    for m in pattern.finditer(text, i):
+        if m.group(1):
+            level += 1 if m.group(1) == "begin" else -1
+            if level == 0:
+                return m.start(), m.end()
+    return None
+
+
+def _begin(text, m, out, ctx, depth) -> int:
+    _, args, i = _arguments(text, m.end(), 1)
+    env = args[0].strip() if args else ""
+    if env in FLOATS:
+        return _float(text, i, env, out, ctx, depth)
+    if env in DISPLAY_MATH or env in SKIPPED or env == "math":
+        span = _env_end(text, i, env)
+        if span is None:
+            return i
+        if env == "math":
+            out.append(_math(text[i:span[0]], text[m.start():span[1]], ctx))
+        elif env in DISPLAY_MATH:
+            _display(text[i:span[0]], env, out, ctx)
+        return span[1]
+    if env in LISTS:
+        ctx.lists.append([LISTS[env], 0])
+        return _arguments(text, i, ENV_ARGS.get(env, 0), optional=-1)[2]
+    if env in ctx.theorems or env == "proof":
+        options, _, i = _arguments(text, i, 0, optional=1)
+        out.append(_PARAGRAPH + _theorem(env, options, text, i, ctx, depth))
+        return i
+    if env in HEADED:
+        out.append(_PARAGRAPH + _name(ctx, *HEADED[env]) + _PARAGRAPH)
+    elif env in BLOCKS:
+        out.append(_PARAGRAPH)
+    if env in ENV_ARGS:
+        i = _arguments(text, i, ENV_ARGS[env], optional=-1)[2]
+    return i
+
+
+def _end(text, m, out, ctx, depth) -> int:
+    _, args, i = _arguments(text, m.end(), 1)
+    env = args[0].strip() if args else ""
+    if env in LISTS and ctx.lists:
+        ctx.lists.pop()
+        out.append(_LINE)
+    elif (env in BLOCKS or env in HEADED or env in ctx.theorems
+          or env == "proof"):
+        out.append(_PARAGRAPH)
+    return i
+
+
+def _item(text, m, out, ctx, depth) -> int:
+    """A list item, on a line of its own: "- " in itemize, "1. " in
+    enumerate (then "(a) ", "i. ", "A. "), or its own label."""
+    options, _, i = _arguments(text, m.end(), 0, optional=1)
+    kind = ctx.lists[-1][0] if ctx.lists else "itemize"
+    if options:
+        label = _text(options[0], ctx, depth)
+        if kind == "description" and label and label[-1] not in ".:;!?":
+            label += ":"
+    elif kind == "enumerate":
+        ctx.lists[-1][1] += 1
+        n = ctx.lists[-1][1]
+        level = sum(1 for k, _ in ctx.lists if k == "enumerate")
+        label = {2: f"({_alph(n)})", 3: f"{_roman(n)}.",
+                 4: f"{_alph(n).upper()}."}.get(level, f"{n}.")
+    else:
+        label = "" if kind == "description" else "-"
+    indent = _INDENT * max(len(ctx.lists) - 1, 0)
+    out.append(_LINE + indent + (label + " " if label else ""))
+    return i
+
+
+def _display(content: str, env: str, out, ctx):
+    """Display math, as in \\begin{align}: each formula on a line."""
+    if env.startswith("alignat"):  # its argument is the number of columns
+        content = content[_arguments(content, 0, 1)[2]:]
+    base = env.rstrip("*")
+    rows = ([content] if base not in _ROWS
+            else _split_top(content, r"\\\\\*?(?:\s*\[[^\]]*\])?"))
+    numbered = not env.endswith("*") and base != "displaymath"
+    _display_rows(rows, numbered, base in _ROWS, out, ctx)
+
+
+def _display_rows(rows: list[str], numbered: bool, aligned: bool, out,
+                  ctx):
+    """Formulas on lines of their own, as text if texlens can write them,
+    and with the numbers that the .aux file gives their labels."""
+    for row in rows:
+        labels = re.findall(r"\\label\s*\{([^{}]*)\}", row)
+        tag = re.search(r"\\tag(\*?)\s*\{([^{}]*)\}", row)
+        number = (numbered and labels and ctx.refs.aux is not None
+                  and not re.search(r"\\(?:nonumber|notag)(?![A-Za-z@])",
+                                    row))
+        row = re.sub(r"\\label\s*\{[^{}]*\}|\\tag\*?\s*\{[^{}]*\}"
+                     r"|\\(?:nonumber|notag)(?![A-Za-z@])", " ", row)
+        if aligned:
+            row = re.sub(r"(?<!\\)&", " ", row)
+        row = " ".join(row.split())
+        if not row:
+            continue
+        line = _math(row, f"\\[{row}\\]", ctx)
+        if tag:
+            line += " " + _text(tag.group(2) if tag.group(1)
+                                else f"({tag.group(2)})", ctx, 0)
+        elif number:
+            line += " " + _text(f"({ctx.refs.ref(labels[0])})", ctx, 0)
+        out.append(_LINE + line + _LINE)
+
+
+_CAPTION = re.compile(r"\\\\|\\(caption|subcaption|subfloat|subfigure|"
+                      r"subtable)(?![A-Za-z@])(\*?)"
+                      r"|\\(begin|end)\s*\{(?:subfigure|subtable)\}")
+
+
+def _float(text, i, env, out, ctx, depth) -> int:
+    """A figure or a table: only its captions, as in "Figure 1: ..."
+    (with the subfigures' captions after it, as in "(a) ...")."""
+    span = _env_end(text, i, env)
+    if span is None:
+        return i
+    kind, content = FLOATS[env], text[i:span[0]]
+    captions, subcaptions, inner = [], [], 0
+    for m in _CAPTION.finditer(content):
+        name = m.group(1)
+        if m.group(3):  # \begin or \end{subfigure}
+            inner += 1 if m.group(3) == "begin" else -1
+        elif name in ("caption", "subcaption"):
+            _, args, _ = _arguments(content, m.end(), 1,
+                                    optional=int(name == "caption"))
+            caption = _text(args[0], ctx, depth) if args else ""
+            if inner or name == "subcaption":
+                subcaptions.append(caption)
+            elif m.group(2):  # \caption*, without a number
+                captions.append(caption)
+            elif args:
+                captions.append(f"{_float_name(kind, ctx)} "
+                                f"{_float_number(kind, ctx)}: {caption}")
+        elif name:  # \subfloat[caption]{...}, as \subfigure[caption]{...}
+            options, _, _ = _arguments(content, m.end(), 0, optional=2)
+            subcaptions.append(_text(options[-1], ctx, depth)
+                               if options else "")
+    subcaptions = [f"({_alph(n)}) {c}" for n, c in enumerate(subcaptions, 1)
+                   if c]
+    for caption in captions + subcaptions:
+        out.append(_PARAGRAPH + caption + _PARAGRAPH)
+    return span[1]
+
+
+def _float_name(kind: str, ctx) -> str:
+    macro, default = FLOAT_NAMES.get(kind, (kind + "name",
+                                            kind.capitalize()))
+    return _name(ctx, macro, default)
+
+
+def _float_number(kind: str, ctx) -> str:
+    """The number of the next caption of a kind of float: the one in the
+    .aux file, else counted here (by chapter if there are chapters)."""
+    n = ctx.floats[kind] = ctx.floats.get(kind, 0) + 1
+    own = ctx.counters[kind] = ctx.counters.get(kind, 0) + 1
+    numbers = ctx.captions.get(kind, [])
+    if n <= len(numbers) and numbers[n - 1]:
+        return _text(numbers[n - 1], ctx, 0)
+    chapter = ctx.numbers.get("chapter")
+    return f"{_text(chapter, ctx, 0)}.{own}" if chapter else str(own)
+
+
+def _captionof(text, m, out, ctx, depth) -> int:
+    """\\captionof{figure}{...}, a caption outside a float."""
+    _, kind, i = _arguments(text, m.end(), 1)
+    _, args, i = _arguments(text, i, 1, optional=1)
+    if kind and args:
+        kind = FLOATS.get(kind[0].strip(), kind[0].strip())
+        head = ("" if m.group(2) else
+                f"{_float_name(kind, ctx)} {_float_number(kind, ctx)}: ")
+        out.append(_PARAGRAPH + head + _text(args[0], ctx, depth)
+                   + _PARAGRAPH)
+    return i
+
+
+def _caption(text, m, out, ctx, depth) -> int:
+    """A caption outside the floats that texlens knows: its text."""
+    _, args, i = _arguments(text, m.end(), 1, optional=1)
+    if args:
+        out.append(_PARAGRAPH + _text(args[0], ctx, depth) + _PARAGRAPH)
+    return i
+
+
+def _theorem(env, options, text, i, ctx, depth) -> str:
+    """The head of a theorem-like environment, as "Lemma 2 (Note). ", or of
+    a proof."""
+    note = _text(options[0], ctx, depth) if options else ""
+    if env == "proof":
+        return (note or _name(ctx, "proofname", "Proof")) + ". "
+    t = ctx.theorems[env]
+    head = _text(t.name, ctx, depth)
+    if t.numbered:
+        head += " " + _theorem_number(t, text, i, ctx)
+    return head + (f" ({note})" if note else "") + ". "
+
+
+_FIRST_LABEL = re.compile(r"\s*\\label\s*\{([^{}]*)\}")
+
+
+def _theorem_number(t, text, i, ctx) -> str:
+    """The number of a theorem: that of its label in the .aux file, if the
+    label comes first, else counted here."""
+    owner = ctx.theorems.get(t.counter, t)  # the theorem whose counter
+    n = ctx.counters[t.counter] = ctx.counters.get(t.counter, 0) + 1
+    within = ctx.numbers.get(owner.within) if owner.within else None
+    label = _FIRST_LABEL.match(text, i)
+    found = label and ctx.refs.label(label.group(1))
+    if found:
+        return _text(found.number, ctx, 0)
+    return f"{_text(within, ctx, 0)}.{n}" if within else str(n)
+
+
+def _footnote(text, m, out, ctx, depth) -> int:
+    """A footnote, inline: (Footnote: ...)."""
+    _, args, i = _arguments(text, m.end(), 1, optional=-1)
+    note = _text(args[0], ctx, depth) if args else ""
+    if note:
+        out.append(f" (Footnote: {note})")
+    return i
+
+
+def _heading(text, m, out, ctx, depth) -> int:
+    """A heading that headings() does not list, such as \\paragraph or
+    \\part, or one that a macro prints: its title, on a line of its own."""
+    _, args, i = _arguments(text, m.end(), 1, optional=1)
+    if not args:
+        return i
+    title = _text(args[0], ctx, depth)
+    if m.group(1) == "part" and not m.group(2):
+        n = ctx.counters["part"] = ctx.counters.get("part", 0) + 1
+        title = f"Part {_roman(n).upper()}: {title}"
+    out.append(_PARAGRAPH + title + _PARAGRAPH)
+    return i
+
+
+def _title(text, m, out, ctx, depth) -> int:
+    """\\title or \\author: kept for \\maketitle."""
+    _, args, i = _arguments(text, m.end(), 1, optional=-1)
+    if args and m.group(1) == "title":
+        ctx.title = args[0]
+    elif args:
+        ctx.authors.append(args[0])
+    return i
+
+
+def _maketitle(text, m, out, ctx, depth) -> int:
+    """The title, then the authors, one per line."""
+    authors = []
+    for source in ctx.authors:
+        for author in _split_top(source, r"\\(?:and|AND)(?![A-Za-z@])"):
+            lines = _split_top(author, r"\\\\\*?(?:\s*\[[^\]]*\])?")
+            authors.append(", ".join(filter(None, (_text(line, ctx, depth)
+                                                   for line in lines))))
+    title = _text(ctx.title, ctx, depth) if ctx.title else ""
+    out.append(_PARAGRAPH + title + _PARAGRAPH + _LINE.join(authors)
+               + _PARAGRAPH)
+    return m.end()
+
+
+def _keywords(text, m, out, ctx, depth) -> int:
+    _, args, i = _arguments(text, m.end(), 1, optional=-1)
+    if args:
+        out.append(_PARAGRAPH + "Keywords: " + _text(args[0], ctx, depth)
+                   + _PARAGRAPH)
+    return i
+
+
+def _definition(text, m, out, ctx, depth) -> int:
+    """A definition in the body, as \\newcommand{\\x}{...}: it prints
+    nothing (texlens reads definitions beforehand)."""
+    name, i = m.group(1), m.end()
+    if name in ("let", "newif") or name.endswith("def"):
+        token = _token(text, i)
+        if token is None:
+            return i
+        i = token[1]
+        if name == "let":  # \let\a\b or \let\a=\b
+            j = skip_spaces(text, i)
+            second = _token(text, j + 1 if text.startswith("=", j) else j)
+            return second[1] if second else i
+        if name.endswith("def"):  # \def\x#1#2{...}
+            j = text.find("{", i)
+            group = read_group(text, j) if j >= 0 else None
+            return group[1] if group else i
+        return i
+    if name.endswith("DocumentCommand"):
+        return _arguments(text, i, 3, tokens=True)[2]
+    if name.endswith("DocumentEnvironment"):
+        return _arguments(text, i, 4)[2]
+    if name in ("newenvironment", "renewenvironment"):
+        i = _arguments(text, i, 1)[2]
+        return _arguments(text, i, 2, optional=-1)[2]
+    if name in ("newtheorem", "newcounter"):  # {env}[counter]{Name}[within]
+        i = _arguments(text, i, 1)[2]
+        if name == "newtheorem":
+            i = _arguments(text, i, 1, optional=1)[2]
+        return _arguments(text, i, 0, optional=1)[2]
+    if name in ("DeclareMathOperator", "newlength"):
+        return _arguments(text, i, 1 + (name == "DeclareMathOperator"),
+                          tokens=True)[2]
+    # \newcommand and the like: the name, [arguments][default], the body.
+    i = _arguments(text, i, 1, tokens=True)[2]
+    return _arguments(text, i, 1, optional=-1)[2]
+
+
+def _today(text, m, out, ctx, depth) -> int:
+    day = datetime.date.today()
+    out.append(f"{_MONTHS[day.month - 1]} {day.day}, {day.year}")
+    return m.end() + 2 if text.startswith("{}", m.end()) else m.end()
+
+
+def _reference(text, m, out, ctx, depth) -> int:
+    """What a reference prints, with the numbers from the .aux file."""
+    name, refs = m.group(1), ctx.refs
+    count = 2 if name.endswith("range") else 1
+    _, args, i = _arguments(text, m.end(), count, optional=-1)
+    if len(args) < count:
+        return i
+    key, keys = args[0], [k for k in args[0].split(",") if k.strip()]
+    if not keys:
+        return i
+    capital = name[0] == "C" or "Cref" in name
+    if name in ("ref", "vref", "Vref", "subref"):
+        latex = refs.ref(key)
+    elif name == "eqref":
+        latex = f"({refs.ref(key)})"
+    elif name in ("pageref", "vpageref"):
+        latex = ("on page~" if name == "vpageref" else "") + refs.pageref(key)
+    elif name in ("nameref", "Nameref"):
+        latex = refs.nameref(key)
+    elif name in ("autoref", "Autoref"):
+        latex = refs.autoref(key, name == "Autoref")
+    elif name.endswith("range"):
+        latex = refs.crefrange(key, args[1], capital, "page" in name)
+    elif "name" in name:  # \namecref, \nameCref, \lcnamecref, ...s
+        latex = refs.namecref(key, capital, name.endswith("s"),
+                              name.startswith("lc"))
+    else:  # \cref, \Cref, \cpageref, \labelcref, ...
+        latex = refs.cref(keys, capital, "page" in name,
+                          not name.startswith("label"))
+    out.append(convert(latex, ctx, depth + 1))
+    return i
+
+
+def _citation(text, m, out, ctx, depth) -> int:
+    """What a citation prints, with the labels from the .aux file."""
+    options, args, i = _arguments(text, m.end(), 1, optional=2)
+    if args:
+        ctx.cited = True
+        latex = ctx.refs.cite(m.group(1), args[0].split(","), options,
+                              bool(m.group(2)))
+        out.append(convert(latex, ctx, depth + 1))
+    return i
+
+
+# Macros of the body that texlens handles before the paper's own
+# definitions of the same names, and those that it handles after them.
+_STRUCTURE = {
+    "begin": _begin, "end": _end, "item": _item, "caption": _caption,
+    "captionof": _captionof, "footnote": _footnote, "footnotetext": _footnote,
+    "thanks": _footnote, "maketitle": _maketitle, "title": _title,
+    "author": _title, "keywords": _keywords,
+    **dict.fromkeys(("chapter", "section", "subsection", "subsubsection",
+                     "paragraph", "subparagraph", "part"), _heading),
+    **dict.fromkeys(("newcommand", "renewcommand", "providecommand",
+                     "DeclareRobustCommand", "newrobustcmd",
+                     "renewrobustcmd", "def", "gdef", "edef", "xdef", "let",
+                     "newif", "newenvironment", "renewenvironment",
+                     "NewDocumentCommand", "RenewDocumentCommand",
+                     "ProvideDocumentCommand", "DeclareDocumentCommand",
+                     "NewDocumentEnvironment", "RenewDocumentEnvironment",
+                     "newtheorem", "DeclareMathOperator", "newcounter",
+                     "newlength"), _definition),
+}
+_BODY = {
+    "today": _today,
+    **dict.fromkeys(("ref", "eqref", "pageref", "vref", "Vref", "vpageref",
+                     "subref", "nameref", "Nameref", "autoref", "Autoref",
+                     "cref", "Cref", "cpageref", "Cpageref", "labelcref",
+                     "labelcpageref", "crefrange", "Crefrange",
+                     "cpagerefrange", "Cpagerefrange", "namecref",
+                     "nameCref", "lcnamecref", "namecrefs", "nameCrefs",
+                     "lcnamecrefs"), _reference),
+    **dict.fromkeys(set(CITATIONS) | {
+        "citeyearpar", "Citet", "Citep", "Citealt", "Citealp", "Citeauthor",
+        "Textcite", "Parencite", "Autocite", "supercite"}, _citation),
+}
 
 
 _ABSTRACT_ENV = re.compile(r"\\begin\s*\{abstract\}(.*?)\\end\s*\{abstract\}",
@@ -469,8 +1051,12 @@ def _lines(code: CodeText, start: int, end: int) -> str:
     that ends in a % comment runs into the next one, and only empty lines
     (not lines with just a comment) separate paragraphs."""
     out = []
-    ends = [s - 1 for s in code.starts[1:]] + [len(code.text)]
-    for line, lo, hi in zip(code.lines, code.starts, ends):
+    first = max(bisect.bisect_right(code.starts, start) - 1, 0)
+    last = bisect.bisect_right(code.starts, end)
+    for k in range(first, min(last, len(code.lines))):
+        line, lo = code.lines[k], code.starts[k]
+        hi = code.starts[k + 1] - 1 if k + 1 < len(code.starts) \
+            else len(code.text)
         if hi < start or lo > end:
             continue
         segment = code.text[max(lo, start):min(hi, end)]
@@ -490,6 +1076,25 @@ def _find(code: CodeText):
     m = _ABSTRACT_MACRO.search(masked)
     group = read_group(masked, m.end()) if m else None
     return (m.end() + 1, group[1] - 1) if group else None
+
+
+def _context(doc: Document, cfg: Config, sources: str,
+             body: bool = False) -> _Context:
+    """A context to convert the text of `doc`, with the macros that
+    `sources` defines. In the body, references and citations print their
+    numbers; in the abstract, they are dropped with a warning."""
+    if body:
+        dropped = {name: n for name, n in DROPPED.items()
+                   if name not in ("begin", "end")}
+        dropped.update(BODY_DROPPED)
+    else:
+        dropped = {**DROPPED, **CITATIONS, **FOOTNOTES, **REFERENCES}
+    dropped.update(map(macro_spec, cfg.notes + cfg.ignore))
+    return _Context(dropped=dropped,
+                    changes={macro_spec(s)[0] for s in cfg.changes},
+                    macros={d.name: d for d in definitions(sources)
+                            if d.body is not None},
+                    switches=doc.switches, body=body)
 
 
 @dataclass
@@ -517,16 +1122,10 @@ def abstract(doc: Document, cfg: Config) -> Abstract:
                               "\\begin{abstract} ... \\end{abstract} "
                               "or \\abstract{...}")
     start, end = span
-    dropped = {**DROPPED, **CITATIONS, **FOOTNOTES, **REFERENCES,
-               **dict(map(macro_spec, cfg.notes + cfg.ignore))}
     sources = preamble.masked
     if code is not preamble:
         sources += "\n" + code.masked[:start]  # definitions before it
-    ctx = _Context(dropped=dropped,
-                   changes={macro_spec(s)[0] for s in cfg.changes},
-                   macros={d.name: d for d in definitions(sources)
-                           if d.body is not None},
-                   switches=doc.switches)
+    ctx = _context(doc, cfg, sources)
     paragraphs = []
     for block in re.split(r"\n[ \t]*\n", _lines(code, start, end)):
         paragraphs += convert(block, ctx).split(_PARAGRAPH)
@@ -537,3 +1136,213 @@ def abstract(doc: Document, cfg: Config) -> Abstract:
                         "accepts it: " + ", ".join(ctx.formatting))
     file, line = code.where(start)
     return Abstract(text, file, line, warnings)
+
+
+@dataclass
+class Chapter:
+    name: str   # the name of its file, such as "1-introduction.txt"
+    title: str  # such as "1 Introduction"
+    text: str
+
+    def words(self) -> int:
+        return len(self.text.split())
+
+
+@dataclass
+class DocumentText:
+    chapters: list[Chapter]
+    warnings: list[str]
+
+
+_PART = re.compile(r"\\\\|\\part(?![A-Za-z@])\*?")
+_LEVEL_NAMES = {level: name for name, level in LEVELS.items()}
+
+
+def _shown(path: Path, root: Path) -> str:
+    try:
+        return Path(os.path.relpath(path, root)).as_posix()
+    except ValueError:  # on another drive (Windows)
+        return str(path)
+
+
+def _slug(text: str) -> str:
+    """A file name for a title, as "garden-snails" for "Garden Snails"."""
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore")
+    slug = "-".join(re.findall(r"[a-z0-9]+", text.decode().lower()))
+    if len(slug) > 60:
+        cut = slug[:61]
+        slug = cut.rsplit("-", 1)[0] if "-" in cut else slug[:60]
+    return slug
+
+
+def _number_headings(heads, entries, ctx):
+    """Give the headings the numbers of the table of contents in the .aux
+    file, matched in order by level and title, as for a \\chapter in the
+    front matter, which has no number."""
+    scratch = replace(ctx, warnings={}, formatting=[], lists=[],
+                      counters={}, refs=References(None, "", {}))
+
+    def key(title: str) -> str:
+        return re.sub(r"\W+", "", _text(title, scratch, 0).lower())
+    keys = [key(e.title) for e in entries]
+    j = 0
+    for h in heads:
+        if not h.number:  # starred
+            continue
+        titles = {key(h.title), key(h.short)} - {""}
+        for k in range(j, len(entries)):
+            if entries[k].kind == _LEVEL_NAMES[h.level] and keys[k] in titles:
+                h.number, j = entries[k].number or "", k + 1
+                break
+
+
+def _part_start(code: CodeText, lo: int, hi: int) -> int:
+    """Where the text of the chapter at `hi` starts: at a \\part right
+    before it, if any, else at the chapter itself."""
+    start = hi
+    for m in _PART.finditer(code.masked, lo, hi):
+        if m.group(0) == "\\\\":
+            continue
+        _, args, end = _arguments(code.masked, m.end(), 1, optional=1)
+        between = re.sub(r"\\label\s*\{[^{}]*\}|\\(?:clear|cleardouble|new)"
+                         r"page(?![A-Za-z@])|\\(?:appendix|phantomsection)"
+                         r"(?![A-Za-z@])", "", code.masked[end:hi])
+        if args and not between.strip():
+            start = m.start()
+    return start
+
+
+def _convert_part(code: CodeText, start: int, end: int, heads, ctx) -> str:
+    """The text between two positions, with the headings in it."""
+    out, pos = [], start
+    ctx.lists = []  # lists do not run from one chapter into the next
+    for h in heads:
+        ctx.expansions = 10000  # a budget for each section
+        out.append(convert(_lines(code, pos, h.pos), ctx))
+        out.append(_PARAGRAPH + _heading_line(h, ctx) + _PARAGRAPH)
+        pos = h.end
+    ctx.expansions = 10000
+    out.append(convert(_lines(code, pos, end), ctx))
+    return _layout("".join(out))
+
+
+def _heading_line(h, ctx) -> str:
+    """A heading, as "2.1 Setup"; it also starts the numbering of what
+    LaTeX numbers within it, such as figures within chapters."""
+    title = _text(h.title, ctx, 0)
+    if not h.number:
+        return title
+    name = _LEVEL_NAMES[h.level]
+    ctx.numbers[name] = h.number
+    for t in ctx.theorems.values():
+        if LEVELS.get(t.within, -1) >= h.level:
+            ctx.counters[t.counter] = 0
+    if h.level == 0:
+        for kind in FLOAT_NAMES:
+            ctx.counters[kind] = 0
+    return f"{_text(h.number, ctx, 0)} {title}".strip()
+
+
+def document(doc: Document, cfg: Config, aux=None) -> DocumentText:
+    """The document as plain text: one Chapter for each chapter, plus one
+    for the text before the first chapter, or a single one if the document
+    has no chapters. As in `abstract`, hidden text, notes, and formatting
+    are left out; so are figures and tables (but not their captions),
+    and the bibliography.
+
+    References and citations print the numbers of the .aux file: `aux`,
+    or the .aux file next to the main file."""
+    code, preamble = doc.body(), doc.preamble()
+    warnings = []
+    path = Path(aux) if aux is not None else doc.main.with_suffix(".aux")
+    shown = str(aux) if aux is not None else path.name
+    found = None
+    if path.is_file():
+        found = read_aux(path)
+        newer = newest_source(path, doc.files)
+        if newer is not None:  # doc.files are resolved paths
+            warnings.append(f"{shown} is older than "
+                            f"{_shown(newer, doc.main.resolve().parent)}: "
+                            f"compile the paper again to update the numbers")
+    elif aux is not None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT),
+                                str(aux))
+    else:
+        warnings.append(f"{shown} not found: compile the paper (or point "
+                        f"--aux to its .aux file) to get the numbers of "
+                        f"references and citations; texlens prints ?? and "
+                        f"[?] instead")
+    sources = preamble.masked + "\n" + code.masked
+    ctx = _context(doc, cfg, sources, body=True)
+    ctx.refs = References(found, preamble.masked, ctx.macros)
+    ctx.theorems = {t.env: t for t in newtheorems(sources)}
+    for call in find_calls(preamble.masked, {"title": 1, "author": 1},
+                           source=preamble.text):
+        if call.name == "title":
+            ctx.title = call.args[0]
+        else:
+            ctx.authors.append(call.args[0])
+    if found is not None:
+        for kind, name in FLOAT_LISTS.items():
+            ctx.captions[kind] = [e.number for e in found.lists.get(name, [])
+                                  if e.kind == kind]
+    heads = [h for h in headings(code) if h.level is not None]
+    if found is not None and found.lists.get("toc"):
+        _number_headings(heads, found.lists["toc"], ctx)
+
+    chapters = [h for h in heads if h.level == 0]
+    starts = [_part_start(code, chapters[k - 1].end if k else 0, h.pos)
+              for k, h in enumerate(chapters)]
+    bounds = list(zip([0] + starts, starts + [len(code.text)],
+                      [None] + chapters))
+    out, names = [], set()
+    for start, end, chapter in bounds:
+        inside = [h for h in heads if start <= h.pos < end]
+        text = _convert_part(code, start, end, inside, ctx)
+        if chapter is None:
+            if chapters and not text:
+                continue
+            title = "Front matter" if chapters else ""
+            name = "0-front-matter" if chapters else doc.main.stem
+        else:  # named after the title in the table of contents
+            number = _text(chapter.number, ctx, 0)
+            slug = _slug(_text(chapter.short or chapter.title, ctx, 0))
+            name = "-".join(filter(None, (re.sub(r"[^A-Za-z0-9.]+", "-",
+                                                 number).strip("-"), slug)))
+            name = name or "chapter"
+            title = f"{number} {_text(chapter.title, ctx, 0)}".strip()
+        unique, n = name, 1
+        while unique in names:
+            n += 1
+            unique = f"{name}-{n}"
+        names.add(unique)
+        out.append(Chapter(unique + ".txt", title, text))
+    warnings += list(ctx.warnings.values())
+    refs = ctx.refs
+    if refs.biblatex and ctx.cited:
+        warnings.append("the paper uses biblatex, which keeps the labels of "
+                        "citations out of the .aux file: texlens prints "
+                        "citations as [?]")
+    for keys, what, printed in ((refs.missing_labels, "labels", "??"),
+                                (refs.missing_citations, "citations", "[?]")):
+        if keys:
+            listed = ", ".join(keys[:10]) + (", ..." if len(keys) > 10
+                                             else "")
+            warnings.append(f"{what} not in {shown}, printed as {printed}: "
+                            f"{listed}")
+    return DocumentText(out, warnings)
+
+
+def write_text(result: DocumentText, directory, doc: Document) -> list[Path]:
+    """Write each chapter to a .txt file in `directory`. Refuses to
+    overwrite a file of the paper."""
+    directory = Path(directory)
+    paths = [directory / c.name for c in result.chapters]
+    for path in paths:
+        if path.resolve() in doc.files:
+            raise FileExistsError(f"{path} is a file of the paper; write "
+                                  f"the text to another directory")
+    directory.mkdir(parents=True, exist_ok=True)
+    for path, chapter in zip(paths, result.chapters):
+        path.write_text(chapter.text + "\n", encoding="utf-8")
+    return paths

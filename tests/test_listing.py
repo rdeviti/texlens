@@ -1,8 +1,8 @@
 import unittest
 
 from texlens.config import Config
-from texlens.latex import (definitions, find_calls, headings, plain,
-                           read_group, word_estimate)
+from texlens.latex import (definitions, find_calls, headings, newtheorems,
+                           plain, read_group, word_estimate)
 from texlens.listing import entries, macros
 from texlens.source import load
 
@@ -53,6 +53,16 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(found, {"a": (1, 1, "A#2"), "b": (1, 0, "B"),
                                  "c": (1, 1, "C"), "e": (0, 0, "E")})
 
+    def test_newtheorems(self):
+        found = newtheorems(r"\newtheorem{theorem}{Theorem}[section]"
+                            r"\newtheorem{lemma}[theorem]{Lemma}"
+                            r"\newtheorem*{remark}{Remark} \\newtheorem{x}{X}")
+        self.assertEqual([(t.env, t.name, t.counter, t.within, t.numbered)
+                          for t in found],
+                         [("theorem", "Theorem", "theorem", "section", True),
+                          ("lemma", "Lemma", "theorem", "", True),
+                          ("remark", "Remark", "remark", "", False)])
+
 
 class HeadingTest(ProjectCase):
     def test_numbering_with_starred_and_appendix(self):
@@ -64,6 +74,19 @@ class HeadingTest(ProjectCase):
         labels = [h.label for h in headings(load(main).body())]
         self.assertEqual(labels, ["1 A", "1.1 B", "C", "2 D", "2.1 E",
                                   "A F", "A.1 G"])
+
+    def test_heading_details(self):
+        main = self.project({"main.tex": (
+            "\\begin{document}\n\\chapter[Short]{Long \\emph{title}}\n"
+            "\\section*{Star}\n\\end{document}\n")})
+        code = load(main).body()
+        heads = headings(code)
+        self.assertEqual([(h.level, h.number, h.title, h.short)
+                          for h in heads],
+                         [(0, "1", "Long \\emph{title}", "Short"),
+                          (1, "", "Star", "")])
+        self.assertEqual(code.text[heads[0].pos:heads[0].end],
+                         "\\chapter[Short]{Long \\emph{title}}")
 
     def test_line_break_before_a_heading_name(self):
         # x\\section{B} is a line break and then text, not a section.

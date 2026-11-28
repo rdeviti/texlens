@@ -16,7 +16,7 @@ from .config import (CONFIG_NAME, ConfigError, apply_overrides, find_config,
                      load_config, validate)
 from .diff import DiffError, build
 from .listing import entries, macros
-from .plaintext import NoAbstractError, abstract
+from .plaintext import NoAbstractError, abstract, document, write_text
 from .source import find_main, load
 from .words import TeXcountError, count_words
 
@@ -63,8 +63,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="texlens",
         description="A lens on your TeX, without the clutter: count the "
         "words of your paper, list its notes to coauthors and revised "
-        "passages, print its abstract as plain text, and build a PDF of its "
-        "changes since a commit. Text that never "
+        "passages, print its abstract or write the whole paper as plain "
+        "text, and build a PDF of its changes since a commit. Text that never "
         "reaches the PDF (\\iffalse, \\if 0, false \\newif switches, comment "
         "environments) is left out.")
     parser.add_argument("--version", action="version",
@@ -126,6 +126,25 @@ def build_parser() -> argparse.ArgumentParser:
                        "print.")
     _common(p)
 
+    p = sub.add_parser("text", help="write the paper as plain text, one .txt "
+                       "file per chapter",
+                       description="Write the paper as plain text: one .txt "
+                       "file per chapter, plus one for the text before the "
+                       "first chapter, or a single file if the paper has no "
+                       "chapters. As for abstract, hidden text, notes, and "
+                       "formatting are left out; so are figures and tables "
+                       "(but not their captions) and the bibliography. "
+                       "References and citations print the numbers of the "
+                       "PDF, from the .aux file of the compiled paper.")
+    _common(p)
+    p.add_argument("--output-dir", metavar="DIR",
+                   help="where to write the files (default: MAIN_text in the "
+                   "current directory)")
+    p.add_argument("--aux", metavar="FILE",
+                   help="the .aux file of the compiled paper (default: "
+                   "MAIN.aux next to the main file), e.g. build/main.aux if "
+                   "latexmk writes to build")
+
     p = sub.add_parser("diff", help="build a PDF with the changes since a "
                        "commit in red (needs latexdiff and latexmk)",
                        description="Build a PDF of the paper as committed "
@@ -181,8 +200,8 @@ def _run(args) -> int:
     doc = load(main_file, cfg.false_ifs, cfg.true_ifs,
                cfg.hidden_environments)
     run = {"words": _words, "notes": _entries, "changes": _entries,
-           "abstract": _abstract, "macros": _macros}[args.command]
-    return run(doc, cfg, args)
+           "abstract": _abstract, "text": _text, "macros": _macros}
+    return run[args.command](doc, cfg, args)
 
 
 def _abstract(doc, cfg, args) -> int:
@@ -194,6 +213,20 @@ def _abstract(doc, cfg, args) -> int:
     # only the abstract.
     print(f"\n({_count(result.words(), 'word')}, "
           f"{_count(len(result.text), 'character')})", file=sys.stderr)
+    return 0
+
+
+def _text(doc, cfg, args) -> int:
+    result = document(doc, cfg, args.aux)
+    paths = write_text(result, args.output_dir or f"{doc.main.stem}_text",
+                       doc)
+    files = [{"file": str(path), "title": chapter.title,
+              "words": chapter.words()}
+             for path, chapter in zip(paths, result.chapters)]
+    if _report(args, files, doc.warnings + result.warnings):
+        return 0
+    for f in files:  # on the standard error, as for abstract
+        print(f"{f['file']}: {_count(f['words'], 'word')}", file=sys.stderr)
     return 0
 
 
