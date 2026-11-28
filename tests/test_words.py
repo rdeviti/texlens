@@ -84,11 +84,13 @@ class FlattenTest(ProjectCase):
             "early before the figure that follows it.",
             "\\begin{figure}\\caption{x}\\end{figure}",
             "%TC:endignore"], 1)]
-        warnings = ignore_warnings(lines)
+        warnings, still_open = ignore_warnings(lines)
         self.assertEqual(len(warnings), 1)
         self.assertIn("f.tex:1", warnings[0])
+        self.assertFalse(still_open)
         only_figure = [lines[0], lines[2], lines[3]]
-        self.assertEqual(ignore_warnings(only_figure), [])
+        self.assertEqual(ignore_warnings(only_figure), ([], False))
+        self.assertEqual(ignore_warnings(lines[:2]), ([], True))
 
 
 @needs_texcount

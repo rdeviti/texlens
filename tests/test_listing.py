@@ -2,7 +2,7 @@ import unittest
 
 from texlens.config import Config
 from texlens.latex import definitions, find_calls, headings, plain, read_group
-from texlens.listing import changes, macros, notes
+from texlens.listing import entries, macros
 from texlens.source import load
 
 from .util import TESTS, ProjectCase
@@ -53,7 +53,7 @@ class HeadingTest(ProjectCase):
             "\\section*{C}\n\\section{D}\n\\subsection[short]{E}\n"
             "\\appendix\n\\section{F}\n\\subsection{G}\n"
             "\\end{document}\n")})
-        labels = [h.label() for h in headings(load(main).body())]
+        labels = [h.label for h in headings(load(main).body())]
         self.assertEqual(labels, ["1 A", "1.1 B", "C", "2 D", "2.1 E",
                                   "A F", "A.1 G"])
 
@@ -63,8 +63,7 @@ class ListingTest(ProjectCase):
         self.doc = load(PAPER)
 
     def test_notes(self):
-        cfg = Config(notes=["todo", "fixme"])
-        found = notes(self.doc, cfg)
+        found = entries(self.doc, ["todo", "fixme"])
         self.assertEqual([(e.macro, e.file, e.line, e.section, e.text)
                           for e in found],
                          [("fixme", "main.tex", 22, "1 Intro",
@@ -77,18 +76,18 @@ class ListingTest(ProjectCase):
             "\\begin{document}\n\\iffalse\\todo{x}\\fi\n"
             "\\begin{comment}\n\\todo{y}\n\\end{comment}\n"
             "% \\todo{z}\n\\end{document}\n")})
-        self.assertEqual(notes(load(main), Config()), [])
+        self.assertEqual(entries(load(main), Config().notes), [])
 
     def test_verbatim_notes_are_not_listed(self):
         main = self.project({"main.tex": (
             "\\begin{document}\n\\verb|\\todo{x}| \\lstinline!\\todo{y}!\n"
             "\\begin{verbatim}\n\\todo{z}\n\\end{verbatim}\n\\todo{real}\n"
             "\\end{document}\n")})
-        self.assertEqual([e.text for e in notes(load(main), Config())],
-                         ["real"])
+        found = entries(load(main), Config().notes)
+        self.assertEqual([e.text for e in found], ["real"])
 
     def test_changes_outermost_only(self):
-        found = changes(self.doc, Config(changes=["rev"]))
+        found = entries(self.doc, ["rev"])
         self.assertEqual([(e.section, e.text, e.words) for e in found],
                          [("1 Intro", "four five", 2),
                           ("2 Method", "thirteen fourteen", 2)])
@@ -98,7 +97,7 @@ class ListingTest(ProjectCase):
             "\\newcommand{\\sys}{Foo}\n\\begin{document}\n"
             "\\begin{abstract}\\rev{a}\\end{abstract}\n\\rev{b}\n"
             "\\section{\\sys{} works}\n\\rev{c \\sys}\n\\end{document}\n")})
-        found = changes(load(main), Config(changes=["rev"]))
+        found = entries(load(main), ["rev"])
         self.assertEqual([(e.section, e.text) for e in found],
                          [("Abstract", "a"), ("Front matter", "b"),
                           ("1 Foo works", "c Foo")])

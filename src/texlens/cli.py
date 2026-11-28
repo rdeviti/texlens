@@ -9,13 +9,13 @@ import shutil
 import sys
 import textwrap
 from collections import Counter
-from pathlib import Path
+from dataclasses import asdict
 
 from . import __version__
 from .config import (CONFIG_NAME, ConfigError, apply_overrides, find_config,
                      load_config, validate)
 from .diff import DiffError, build
-from .listing import changes, macros, notes
+from .listing import entries, macros
 from .plaintext import NoAbstractError, abstract
 from .source import find_main, load
 from .words import TeXcountError, count_words
@@ -180,21 +180,14 @@ def _run(args) -> int:
         return _diff(main_file, cfg, args)
     doc = load(main_file, cfg.false_ifs, cfg.true_ifs,
                cfg.hidden_environments)
-    if args.command == "words":
-        return _words(doc, cfg, args)
-    if args.command in ("notes", "changes"):
-        return _entries(doc, cfg, args)
-    if args.command == "abstract":
-        return _abstract(doc, cfg, args)
-    return _macros(doc, cfg, args)
+    run = {"words": _words, "notes": _entries, "changes": _entries,
+           "abstract": _abstract, "macros": _macros}[args.command]
+    return run(doc, cfg, args)
 
 
 def _abstract(doc, cfg, args) -> int:
     result = abstract(doc, cfg)
-    warnings = doc.warnings + result.warnings
-    _warn(warnings)
-    if args.json:
-        _print_json("abstract", result.text, warnings)
+    if _report(args, result.text, doc.warnings + result.warnings):
         return 0
     print(result.text)
     # On the standard error, so that `texlens abstract | pbcopy` copies
@@ -217,55 +210,64 @@ def _diff(main_file, cfg, args) -> int:
     return 1 if result.warnings else 0
 
 
-def _print_json(command: str, result, warnings):
-    print(json.dumps({command: result, "warnings": warnings}, indent=2))
+def _report(args, result, warnings) -> bool:
+    """Print the warnings, and with --json the result; whether it did."""
+    _warn(warnings)
+    if args.json:
+        print(json.dumps({args.command: result, "warnings": warnings},
+                         indent=2, default=asdict))  # e.g. Entry or Macro
+    return args.json
 
 
 def _words(doc, cfg, args) -> int:
     result = count_words(doc, cfg, args.texcount, args.keep)
-    _warn(result.warnings)
-    if args.json:
-        counts = result.as_dict()
-        del counts["warnings"]
-        _print_json("words", counts, result.warnings)
+    counts = asdict(result)
+    del counts["warnings"]
+    if _report(args, counts, result.warnings):
         return 0
     print(f"Counted from {result.start} to {result.stop}.")
     rows = [("Words in text", result.text, True),
             ("Words in headings", result.headers, True),
             ("Words in captions", result.captions, cfg.captions),
-            ("Formulas", result.inline_math + result.display_math, cfg.math)]
+            ("Formulas", result.inline_math + result.display_math, cfg.math),
+            ("Word count", result.total, True)]
     for label, value, counted in rows:
         note = "" if counted else "  (not counted)"
         print(f"  {label + ':':<20}{value:>8}{note}")
-    print(f"  {'Word count:':<20}{result.total:>8}")
     return 0
 
 
 def _entries(doc, cfg, args) -> int:
     kind = args.command
-    names = cfg.notes if kind == "notes" else cfg.changes
-    if not names:
-        print(f"texlens: no {kind[:-1]} macros configured; use "
-              f"--{kind[:-1]} NAME or [macros] {kind} in {CONFIG_NAME}",
-              file=sys.stderr)
-        return 2
-    found = notes(doc, cfg) if kind == "notes" else changes(doc, cfg)
-    _warn(doc.warnings)
-    if args.json:
-        _print_json(kind, [e.as_dict() for e in found], doc.warnings)
+    noun = kind[:-1]  # note or change
+    specs = getattr(cfg, kind)  # cfg.notes or cfg.changes
+    if not specs:
+        raise ConfigError(f"no {noun} macros configured; use --{noun} NAME "
+                          f"or [macros] {kind} in {CONFIG_NAME}")
+    found = entries(doc, specs)
+    if _report(args, found, doc.warnings):
         return 0
-    if args.summary:
-        _summary(found, kind)
-        return 0
-    width = shutil.get_terminal_size((100, 20)).columns
-    for e in found:
-        print(f"{e.file}:{e.line}  [{e.section}]  \\{e.macro}")
-        if args.full:
-            print(textwrap.indent(textwrap.fill(e.text, width - 4), "    "))
-        else:
-            print("    " + textwrap.shorten(e.text, width - 4,
-                                            placeholder=" ..."))
-    _summary(found, kind, totals_only=True)
+    if not args.summary:  # the list, then the totals
+        width = shutil.get_terminal_size((100, 20)).columns
+        for e in found:
+            print(f"{e.file}:{e.line}  [{e.section}]  \\{e.macro}")
+            if args.full:
+                print(textwrap.indent(textwrap.fill(e.text, width - 4),
+                                      "    "))
+            else:
+                print("    " + textwrap.shorten(e.text, width - 4,
+                                                placeholder=" ..."))
+    per_macro = Counter(e.macro for e in found)
+    macros_text = ", ".join(f"\\{m}: {n}" for m, n in per_macro.items())
+    print(_count(len(found), noun) + (f" ({macros_text})" if found else ""))
+    if args.summary:  # the totals, then each section's
+        sections = {}
+        for e in found:
+            n, w = sections.get(e.section, (0, 0))
+            sections[e.section] = (n + 1, w + e.words)
+        for section, (n, w) in sections.items():
+            print(f"  {section}: {_count(n, noun)}, about "
+                  f"{_count(w, 'word')}")
     return 0
 
 
@@ -273,26 +275,9 @@ def _count(n: int, noun: str) -> str:
     return f"{n} {noun}{'' if n == 1 else 's'}"
 
 
-def _summary(found, kind, totals_only=False):
-    noun = kind[:-1]  # note or change
-    per_macro = Counter(e.macro for e in found)
-    macros_text = ", ".join(f"\\{m}: {n}" for m, n in per_macro.items())
-    print(_count(len(found), noun) + (f" ({macros_text})" if found else ""))
-    if totals_only:
-        return
-    sections = {}
-    for e in found:
-        n, w = sections.get(e.section, (0, 0))
-        sections[e.section] = (n + 1, w + e.words)
-    for section, (n, w) in sections.items():
-        print(f"  {section}: {_count(n, noun)}, about {_count(w, 'word')}")
-
-
 def _macros(doc, cfg, args) -> int:
     found = macros(doc, cfg)
-    _warn(doc.warnings)
-    if args.json:
-        _print_json("macros", [m.as_dict() for m in found], doc.warnings)
+    if _report(args, found, doc.warnings):
         return 0
     if not found:
         print("No macros defined in the project.")
@@ -304,6 +289,5 @@ def _macros(doc, cfg, args) -> int:
         print(f"\\{m.name:<{name_width - 1}}{args_text:>5}{m.uses:>7}  "
               f"{m.treatment}")
     print(f"\nConfigure macros in {CONFIG_NAME} next to "
-          f"{Path(doc.main).name}, or with "
-          f"--note/--change/--ignore/--word.")
+          f"{doc.main.name}, or with --note/--change/--ignore/--word.")
     return 0

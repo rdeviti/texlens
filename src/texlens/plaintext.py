@@ -8,7 +8,7 @@ import unicodedata
 from dataclasses import dataclass, field
 
 from .config import Config, macro_spec
-from .latex import definitions, match_braces, read_group
+from .latex import MACRO_NAME, definitions, read_group, skip_spaces
 from .source import CodeText, Document, split_comment
 from .words import BUILTIN_IGNORE
 
@@ -63,27 +63,25 @@ SYMBOLS = {
     "etal": "et al.", "ie": "i.e.,", "eg": "e.g.,",
 }
 # Formatting that a form may accept: texlens drops it and lists it in a
-# warning. Name -> number of arguments (the last one is the text).
-EMPHASIS = {
-    "emph": 1, "textit": 1, "textbf": 1, "textsl": 1, "texttt": 1,
-    "textsc": 1, "underline": 1, "uline": 1, "textsuperscript": 1,
-    "textsubscript": 1,
-}
+# warning. Each takes one argument, the text.
+EMPHASIS = {"emph", "textit", "textbf", "textsl", "texttt", "textsc",
+            "underline", "uline", "textsuperscript", "textsubscript"}
 # The same as switches, as in {\em text} or {\bfseries text}.
 SWITCHES = {"em", "it", "bf", "sl", "tt", "sc", "itshape", "bfseries",
             "slshape", "ttfamily", "scshape"}
-# Other macros that print the text of their last argument.
+# Macros that print the text of their last argument: name -> arguments.
 TEXT = {
+    **dict.fromkeys(EMPHASIS, 1),
     "textrm": 1, "textsf": 1, "textup": 1, "textmd": 1, "textnormal": 1,
     "mbox": 1, "hbox": 1, "makebox": 1, "fbox": 1, "framebox": 1, "text": 1,
     "textcolor": 2, "colorbox": 2, "fcolorbox": 3, "href": 2, "parbox": 2,
     "raisebox": 2, "foreignlanguage": 2, "hyperlink": 2, "hypertarget": 2,
     "NoCaseChange": 1,
 }
-# Conditionals that take their texts as arguments: name -> (arguments, the
-# one that texlens keeps).
-ARGUMENT_IFS = {"ifthenelse": (3, 1), "iftoggle": (3, 1), "ifbool": (3, 1),
-                "ifdef": (3, 1), "ifundef": (3, 1), "IfFileExists": (3, 1)}
+# Conditionals that take the condition and two texts as arguments, as in
+# \ifthenelse{condition}{text}{other text}.
+ARGUMENT_IFS = {"ifthenelse", "iftoggle", "ifbool", "ifdef", "ifundef",
+                "IfFileExists"}
 VERBATIM = {"url", "path", "nolinkurl"}
 ACCENTS = {
     "'": "\u0301", "`": "\u0300", "^": "\u0302", '"': "\u0308",
@@ -91,9 +89,12 @@ ACCENTS = {
     "v": "\u030c", "H": "\u030b", "c": "\u0327", "k": "\u0328",
     "r": "\u030a", "d": "\u0323", "b": "\u0331",
 }
-ESCAPES = {"%": "%", "&": "&", "$": "$", "#": "#", "_": "_", "{": "{",
-           "}": "}", " ": " ", ",": " ", ";": " ", ":": " ", "!": "",
-           "@": "", "/": "", "-": "", ">": " ", "*": ""}
+# Control symbols that print something other than the symbol, as \, does;
+# the others, such as \%, print the symbol.
+ESCAPES = {",": " ", ";": " ", ":": " ", "!": "", "@": "", "/": "", "-": "",
+           ">": " ", "*": ""}
+PUNCTUATION = {"---": "—", "--": "–", "``": "“", "''": "”", "`": "‘",
+               "'": "’", "~": " "}
 
 # Math: commands that texlens can write as text.
 MATH_SYMBOLS = {
@@ -121,11 +122,11 @@ SUPERSCRIPTS = dict(zip("0123456789+-=()ni", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻�
 SUBSCRIPTS = dict(zip("0123456789+-=()", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎"))
 
 _CONTROL_WORD = re.compile(r"\\([A-Za-z@]+)(\*?)")
+_PUNCTUATION = re.compile(r"---?|``?|''?|~")  # the keys of PUNCTUATION
 _UNEVALUATED_IFS = {"if", "ifx", "ifnum", "ifdim", "ifcat", "ifodd",
                     "ifcase", "ifmmode", "ifvmode", "ifhmode", "ifinner",
                     "ifdefined", "ifcsname"}
 _PARAGRAPH = "\x00"  # marks \par in converted text
-_EXPANSIONS = 10000  # at most this many macro expansions
 
 
 @dataclass
@@ -133,16 +134,13 @@ class _Context:
     dropped: dict[str, int]
     changes: set[str]
     macros: dict           # name -> Definition, for expansion
-    switches: dict[str, bool] = field(default_factory=dict)
-    warnings: list[str] = field(default_factory=list)
-    warned: set[str] = field(default_factory=set)
+    switches: dict[str, bool]
+    warnings: dict[str, str] = field(default_factory=dict)  # key -> message
     formatting: list[str] = field(default_factory=list)
-    expansions: int = _EXPANSIONS
+    expansions: int = 10000  # at most this many macro expansions
 
     def warn(self, key: str, message: str):
-        if key not in self.warned:
-            self.warned.add(key)
-            self.warnings.append(message)
+        self.warnings.setdefault(key, message)
 
     def formatted(self, source: str):
         """Remember formatting that was dropped, to list it at the end."""
@@ -150,16 +148,10 @@ class _Context:
             self.formatting.append(source)
 
 
-def _skip_spaces(text: str, i: int) -> int:
-    while i < len(text) and text[i] in " \t\n":
-        i += 1
-    return i
-
-
 def _token(text: str, i: int):
     """An argument given without braces, as in \\sys 5: the next character
     or control word. Returns (argument, position after it) or None."""
-    i = _skip_spaces(text, i)
+    i = skip_spaces(text, i)
     if i >= len(text) or text[i] in "}%":
         return None
     m = _CONTROL_WORD.match(text, i)
@@ -207,50 +199,20 @@ def convert(text: str, ctx: _Context, depth: int = 0) -> str:
     out, i = [], 0
     while i < len(text):
         c = text[i]
-        if c == "\\":
+        if c == "\\":  # a control word, or a control symbol such as \%
             m = _CONTROL_WORD.match(text, i)
-            if m is None:  # a control symbol, such as \% or \'
-                i = _control_symbol(text, i, out, ctx, depth)
-            elif m.group(1) in SWITCHES and m.group(1) not in ctx.macros:
-                # {\em text}: the switch lasts until the end of the group.
-                rest = convert(text[m.end():], ctx, depth + 1)
-                out.append(rest)
-                ctx.formatted(f"{{\\{m.group(1)} {_short(rest)}}}")
-                i = len(text)
-            else:
-                i = _macro(text, m, out, ctx, depth)
-        elif c == "{":
-            group = read_group(text, i, "{")
-            if group is None:
-                i += 1
-                continue
+            i = (_macro(text, m, out, ctx, depth) if m
+                 else _control_symbol(text, i, out, ctx, depth))
+        elif c == "{" and (group := read_group(text, i)):
             out.append(convert(group[0], ctx, depth + 1))
             i = group[1]
-        elif c == "}":
+        elif c in "{}":  # a brace without its pair
             i += 1
         elif c == "$":
             i = _dollar_math(text, i, out, ctx)
-        elif c == "~":
-            out.append(" ")
-            i += 1
-        elif text.startswith("---", i):
-            out.append("—")
-            i += 3
-        elif text.startswith("--", i):
-            out.append("–")
-            i += 2
-        elif text.startswith("``", i):
-            out.append("“")
-            i += 2
-        elif text.startswith("''", i):
-            out.append("”")
-            i += 2
-        elif c == "`":
-            out.append("‘")
-            i += 1
-        elif c == "'":
-            out.append("’")
-            i += 1
+        elif p := _PUNCTUATION.match(text, i):
+            out.append(PUNCTUATION[p[0]])
+            i = p.end()
         else:
             out.append(c)
             i += 1
@@ -273,7 +235,7 @@ def _control_symbol(text, i, out, ctx, depth) -> int:
             return i + 2
         out.append(_math(text[i + 2:end], text[i:end + 2], ctx))
         return end + 2
-    if symbol in ACCENTS and symbol not in ESCAPES:
+    if symbol in ACCENTS:
         return _accent(text, i + 2, symbol, out, ctx, depth)
     out.append(ESCAPES.get(symbol, symbol))
     return i + 2
@@ -281,16 +243,10 @@ def _control_symbol(text, i, out, ctx, depth) -> int:
 
 def _accent(text, i, symbol, out, ctx, depth) -> int:
     """\\'e or \\'{e}: the letter with its accent."""
-    i = _skip_spaces(text, i)
-    group = read_group(text, i, "{")
-    if group is not None:
-        letter, i = convert(group[0], ctx, depth + 1), group[1]
-    else:
-        token = _token(text, i)
-        if token is None:
-            return i
-        letter, i = convert(token[0], ctx, depth + 1), token[1]
-    out.append(unicodedata.normalize("NFC", letter + ACCENTS[symbol]))
+    _, args, i = _arguments(text, skip_spaces(text, i), 1, tokens=True)
+    if args:
+        letter = convert(args[0], ctx, depth + 1)
+        out.append(unicodedata.normalize("NFC", letter + ACCENTS[symbol]))
     return i
 
 
@@ -305,7 +261,7 @@ def _dollar_math(text, i, out, ctx) -> int:
     return end + len(delimiter)
 
 
-def _scripts(m) -> str | None:
+def _scripts(m) -> str:
     table = SUPERSCRIPTS if m.group(1) == "^" else SUBSCRIPTS
     content = m.group(2) if m.group(2) is not None else m.group(3)
     content = content.replace(" ", "")
@@ -343,25 +299,24 @@ def _conditional(text, m, out, ctx, depth) -> int:
     definition: keep the text before its \\else."""
     name, i = m.group(1), m.end()
     if name in ARGUMENT_IFS:
-        count, keep = ARGUMENT_IFS[name]
-        _, args, k = _arguments(text, i, count)
+        _, args, k = _arguments(text, i, 3)
         ctx.warn(name, f"\\{name}: texlens cannot evaluate this conditional; "
                  "kept the text of its first branch")
-        if len(args) == count:
-            out.append(convert(args[keep], ctx, depth + 1))
+        if len(args) == 3:
+            out.append(convert(args[1], ctx, depth + 1))
         return k
-    level, branch_end, k = 1, None, i
-    for word in re.finditer(r"\\([A-Za-z@]+)", text[i:]):
+    level, branch_end = 1, None
+    for word in MACRO_NAME.finditer(text, i):
         w = word.group(1)
         if w.startswith("if") and w not in ctx.macros \
                 and w not in ARGUMENT_IFS:
             level += 1
         elif w == "else" and level == 1 and branch_end is None:
-            branch_end = i + word.start()
+            branch_end = word.start()
         elif w == "fi":
             level -= 1
             if level == 0:
-                k = i + word.end()
+                k = word.end()
                 break
     else:  # no \fi: not a conditional, or one that ends elsewhere
         ctx.warn(name, f"\\{name}: unknown macro or a conditional without "
@@ -407,7 +362,7 @@ def _expand(text, m, out, ctx, depth) -> int:
         n = int(p.group(2))
         value = params[n - 1] if n <= len(params) else ""
         # Keep \else#1 apart, as TeX does, instead of making it \elsetext.
-        return (p.group(1) + " " if p.group(1) else "") + value
+        return f"{p[1]} {value}" if p[1] else value
     body = re.sub(r"(\\[A-Za-z@]+)?#(\d)", parameter, d.body)
     out.append(convert(body, ctx, depth + 1))
     return i
@@ -415,6 +370,12 @@ def _expand(text, m, out, ctx, depth) -> int:
 
 def _macro(text, m, out, ctx, depth) -> int:
     name, i = m.group(1), m.end()
+    if name in SWITCHES and name not in ctx.macros:
+        # {\em text}: the switch lasts until the end of the group.
+        rest = convert(text[i:], ctx, depth + 1)
+        out.append(rest)
+        ctx.formatted(f"{{\\{name} {_short(rest)}}}")
+        return len(text)
     if name in REFERENCES:
         ctx.warn(name, f"\\{name}: dropped, but LaTeX prints a reference "
                  "there; edit the text around it")
@@ -466,15 +427,14 @@ def _macro(text, m, out, ctx, depth) -> int:
         if args:
             out.append(_math(args[0], text[m.start():i], ctx))
         return i
-    if name in EMPHASIS or name in TEXT:
-        _, args, i = _arguments(text, i, EMPHASIS.get(name) or TEXT[name],
-                                optional=-1)
+    if name in TEXT:
+        _, args, i = _arguments(text, i, TEXT[name], optional=-1)
         content = convert(args[-1], ctx, depth + 1) if args else ""
         out.append(content)
         if name in EMPHASIS and content.strip():
             ctx.formatted(f"\\{name}{{{_short(content)}}}")
         return i
-    j = _skip_spaces(text, i)
+    j = skip_spaces(text, i)
     if j < len(text) and text[j] in "{[":
         _, args, k = _arguments(text, j, 1, optional=-1)
         if args and args[-1].strip():
@@ -509,10 +469,8 @@ def _lines(code: CodeText, start: int, end: int) -> str:
     that ends in a % comment runs into the next one, and only empty lines
     (not lines with just a comment) separate paragraphs."""
     out = []
-    for k, line in enumerate(code.lines):
-        lo = code.starts[k]
-        hi = code.starts[k + 1] - 1 if k + 1 < len(code.lines) \
-            else len(code.text)
+    ends = [s - 1 for s in code.starts[1:]] + [len(code.text)]
+    for line, lo, hi in zip(code.lines, code.starts, ends):
         if hi < start or lo > end:
             continue
         segment = code.text[max(lo, start):min(hi, end)]
@@ -530,12 +488,8 @@ def _find(code: CodeText):
     if m:
         return m.span(1)
     m = _ABSTRACT_MACRO.search(masked)
-    group = read_group(masked, m.end(), "{", match_braces(masked)) \
-        if m else None
-    if group is None:
-        return None
-    end = group[1] - 1
-    return end - len(group[0]), end
+    group = read_group(masked, m.end()) if m else None
+    return (m.end() + 1, group[1] - 1) if group else None
 
 
 @dataclass
@@ -563,13 +517,8 @@ def abstract(doc: Document, cfg: Config) -> Abstract:
                               "\\begin{abstract} ... \\end{abstract} "
                               "or \\abstract{...}")
     start, end = span
-    dropped = dict(DROPPED)
-    dropped.update(CITATIONS)
-    dropped.update(FOOTNOTES)
-    dropped.update(REFERENCES)
-    for spec in cfg.notes + cfg.ignore:
-        name, n = macro_spec(spec)
-        dropped[name] = n
+    dropped = {**DROPPED, **CITATIONS, **FOOTNOTES, **REFERENCES,
+               **dict(map(macro_spec, cfg.notes + cfg.ignore))}
     sources = preamble.masked
     if code is not preamble:
         sources += "\n" + code.masked[:start]  # definitions before it
@@ -582,8 +531,9 @@ def abstract(doc: Document, cfg: Config) -> Abstract:
     for block in re.split(r"\n[ \t]*\n", _lines(code, start, end)):
         paragraphs += convert(block, ctx).split(_PARAGRAPH)
     text = "\n\n".join(p for p in map(_tidy, paragraphs) if p)
+    warnings = list(ctx.warnings.values())
     if ctx.formatting:
-        ctx.warnings.append("formatting removed; add it back if the form "
-                            "accepts it: " + ", ".join(ctx.formatting))
+        warnings.append("formatting removed; add it back if the form "
+                        "accepts it: " + ", ".join(ctx.formatting))
     file, line = code.where(start)
-    return Abstract(text, file, line, ctx.warnings)
+    return Abstract(text, file, line, warnings)

@@ -18,7 +18,7 @@ from __future__ import annotations
 import bisect
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
 
@@ -58,17 +58,20 @@ INLINE_VERBATIM = r"""
       (?:\{[^{}]*\}|(?P<ud>[^\s{])(?:(?!(?P=ud)).)*(?P=ud))
   | \\href(?![A-Za-z@])\s*\{[^{}]*\}
 """
-# Escaped backslashes come first, so that \\verb is not read as \verb.
-_INLINE_VERBATIM = re.compile(r"(?P<pair>\\\\)|" + INLINE_VERBATIM, re.X)
-_MAY_HAVE_VERBATIM = re.compile(r"\\(?:verb|lstinline|mintinline|url|path"
-                                r"|href)")
+# Escaped backslashes come first, so that \\verb is not read as \verb. (With
+# every alternative starting with \, re can skip quickly to the next \.)
+_INLINE_VERBATIM = re.compile(r"\\(?P<pair>\\)|" + INLINE_VERBATIM, re.X)
+PACKAGES = (r"\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*"
+            r"\{(?P<packages>[^{}]*)\}")
 
 # Definition commands, and how many brace groups of LaTeX code (argument
 # specifications and bodies) follow the name they define.
 _DEFINITION_GROUPS = {"define": 1, "docdefine": 2, "envdefine": 2,
                       "docenvdefine": 3, "def": 1}
 
-_TOKEN = re.compile(r"""
+# Every token starts with \, { or }: the lookahead lets re skip the other
+# characters quickly.
+_TOKEN = re.compile(r"""(?=[\\{}])(?:
     (?P<verbatim>""" + INLINE_VERBATIM + r""")
   | (?P<define>\\(?:(?:re)?newcommand|providecommand|DeclareRobustCommand
        |(?:re|provide)?newrobustcmd)\*?
@@ -92,13 +95,12 @@ _TOKEN = re.compile(r"""
   | (?P<import>\\(?P<isub>sub)?(?:import|inputfrom|includefrom)\s*
        \{(?P<idir>[^{}]*)\}\s*\{(?P<ifile>[^{}]*)\})
   | (?P<includeonly>\\includeonly\s*\{(?P<only>[^{}]*)\})
-  | (?P<package>\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?\s*
-       \{(?P<packages>[^{}]*)\})
+  | (?P<package>""" + PACKAGES + r""")
   | (?P<excludecomment>\\excludecomment\s*\{(?P<excluded>[^{}]*)\})
   | (?P<escaped>\\[{}%\\])
   | (?P<lbrace>\{)
   | (?P<rbrace>\})
-""", re.X)
+)""", re.X)
 
 BEGIN_DOCUMENT = re.compile(r"\\begin\s*\{document\}")
 END_DOCUMENT = re.compile(r"\\end\s*\{document\}")
@@ -109,17 +111,8 @@ _BEFORE_CLASS = re.compile(r"\\(?:RequirePackage|PassOptionsToPackage|"
                            r"(?![A-Za-z@])")
 
 
-def _masker(fill: str):
-    def replace(m):
-        text = m.group(0)
-        if m.group("pair"):
-            return text
-        return "".join("\n" if c == "\n" else fill for c in text)
-    return replace
-
-
-_MASK_NUL = _masker("\0")
-_MASK_SPACE = _masker(" ")
+# A % after an even number of backslashes: the start of a comment.
+_COMMENT = re.compile(r"(?<!\\)(?:\\\\)*%")
 
 
 def split_comment(line: str) -> tuple[str, str]:
@@ -129,26 +122,22 @@ def split_comment(line: str) -> tuple[str, str]:
     not start a comment."""
     if "%" not in line:
         return line, ""
-    search = line
-    if _MAY_HAVE_VERBATIM.search(line):
-        search = _INLINE_VERBATIM.sub(_MASK_NUL, line)
-    start = 0
-    while True:
-        i = search.find("%", start)
-        if i < 0:
-            return line, ""
-        backslashes = i - len(search[:i].rstrip("\\"))
-        if backslashes % 2 == 0:
-            return line[:i], line[i:]
-        start = i + 1
+    m = _COMMENT.search(mask_inline_verbatim(line))
+    if m is None:
+        return line, ""
+    i = m.end() - 1  # the %
+    return line[:i], line[i:]
+
+
+def _blank(m) -> str:
+    text = m.group(0)
+    return text if m.group("pair") else re.sub(r"[^\n]", " ", text)
 
 
 def mask_inline_verbatim(code: str) -> str:
     """`code` with inline verbatim text, such as \\verb|...|, replaced by
     spaces, so that positions stay the same."""
-    if not _MAY_HAVE_VERBATIM.search(code):
-        return code
-    return _INLINE_VERBATIM.sub(_MASK_SPACE, code)
+    return _INLINE_VERBATIM.sub(_blank, code)
 
 
 def _empty(m) -> str:
@@ -162,8 +151,6 @@ def empty_inline_verbatim(code: str) -> str:
     """`code` with the arguments of inline verbatim commands emptied, as in
     \\url{}, for TeXcount: it would read a % in a URL as a comment, and the
     code in \\lstinline as words. \\verb, which TeXcount handles, is kept."""
-    if not _MAY_HAVE_VERBATIM.search(code):
-        return code
     return _INLINE_VERBATIM.sub(_empty, code)
 
 
@@ -210,11 +197,11 @@ class CodeText:
 class Document:
     main: Path
     lines: list[Line]
-    warnings: list[str] = field(default_factory=list)
-    files: list[Path] = field(default_factory=list)  # all files read
+    warnings: list[str]
+    files: list[Path]  # all files read
     # The conditionals that texlens can evaluate, as in {"ifdraft": False},
     # with the values of \newif switches at the end of the document.
-    switches: dict[str, bool] = field(default_factory=dict)
+    switches: dict[str, bool]
 
     def search(self, pattern: re.Pattern, start=(0, 0)):
         """First (line, column, match) at or after `start` where `pattern`
@@ -230,7 +217,7 @@ class Document:
                 return i, m.start(), m
         return None
 
-    def find(self, markers, start=(0, 0)):
+    def find(self, markers, start):
         """First (line, column) at or after `start` where one of `markers`
         appears in code, or None."""
         if not markers:
@@ -238,21 +225,10 @@ class Document:
         found = self.search(marker_pattern(markers), start)
         return found[:2] if found else None
 
-    def has_begin_document(self) -> bool:
-        return self.search(BEGIN_DOCUMENT) is not None
-
     def begin_document(self):
         """Position right after \\begin{document} (or the very start)."""
         found = self.search(BEGIN_DOCUMENT)
-        if found is None:
-            return 0, 0
-        line, _, m = found
-        return line, m.end()
-
-    def end_document(self):
-        """Position of \\end{document} (or the very end)."""
-        found = self.search(END_DOCUMENT, self.begin_document())
-        return found[:2] if found else (len(self.lines), 0)
+        return (found[0], found[2].end()) if found else (0, 0)
 
     def slice(self, start, end) -> list[Line]:
         """The lines between two (line, column) positions. The last line keeps
@@ -272,21 +248,23 @@ class Document:
     def code(self, start, end) -> CodeText:
         """The code between two positions, without comments, and with the
         content of verbatim environments replaced by spaces."""
-        parts, starts, lines, offset = [], [], [], 0
-        for line in self.slice(start, end):
+        lines, parts, starts, offset = self.slice(start, end), [], [], 0
+        for line in lines:
             if line.opaque:
                 code = " " * len(line.text)
             else:
                 code = split_comment(line.text)[0]
             parts.append(code)
             starts.append(offset)
-            lines.append(line)
             offset += len(code) + 1
         return CodeText("\n".join(parts), starts, lines)
 
     def body(self) -> CodeText:
-        """The code of the document body, from \\begin{document} on."""
-        return self.code(self.begin_document(), self.end_document())
+        """The code of the document body, from \\begin{document} to
+        \\end{document} (or the very end)."""
+        begin = self.begin_document()
+        end = self.search(END_DOCUMENT, begin)
+        return self.code(begin, end[:2] if end else (len(self.lines), 0))
 
     def preamble(self) -> CodeText:
         return self.code((0, 0), self.begin_document())
@@ -328,22 +306,13 @@ class _Reader:
         self.files: list[Path] = []
         self.lines: list[Line] = []
         self.warnings: list[str] = []
-        self.warned: set[str] = set()
+        self.warned: set[str] = set()  # conditionals that take arguments
 
     def visible(self) -> bool:
         return self.hidden_env is None and all(f.visible for f in self.stack)
 
-    def in_definition(self) -> bool:
-        return (self.definition_groups > 0
-                and self.depth > self.definition_depth)
-
-    def warn_once(self, key: str, message: str):
-        if key not in self.warned:
-            self.warned.add(key)
-            self.warnings.append(message)
-
-    def read(self, path: Path, shown: str, bases: list[Path],
-             body_only: bool = False):
+    def read(self, path: Path, bases: list[Path], body_only: bool = False):
+        shown = _display(path, self.root)
         real = path.resolve()
         if real in self.open_files:
             self.warnings.append(f"{shown}: skipped, it includes itself")
@@ -361,17 +330,17 @@ class _Reader:
         lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         if lines[-1] == "":
             lines.pop()
-        numbers = list(range(1, len(lines) + 1))
+        first = 1  # the number of the first line
         if body_only or (self.open_files and _is_document(lines)):
             # A \subfile, or a document of its own read with \input (as with
             # the standalone or docmute packages): only its body is used.
-            lines, numbers = _document_body(lines, numbers)
+            first, lines = _document_body(lines)
         self.open_files.append(real)
         if real not in self.files:
             self.files.append(real)
-        depth = self.depth
-        for n, line in zip(numbers, lines):
-            self._line(line, shown, n, path.parent, bases)
+        depth, here = self.depth, path.parent
+        for n, line in enumerate(lines, first):
+            self._line(line, shown, n, here, bases)
         self._end_file(shown, depth)
         self.open_files.pop()
 
@@ -474,11 +443,12 @@ class _Reader:
             if (name not in self.switches and following == "{"
                     and _two_groups(rest)):
                 # e.g. the ifdraft package's \ifdraft{draft text}{final text}
-                self.warn_once(
-                    "args:" + name,
-                    f"{where}: \\if{name} takes arguments here, so texlens "
-                    f"cannot evaluate it as a conditional and keeps both "
-                    f"texts")
+                if name not in self.warned:
+                    self.warned.add(name)
+                    self.warnings.append(
+                        f"{where}: \\if{name} takes arguments here, so "
+                        f"texlens cannot evaluate it as a conditional and "
+                        f"keeps both texts")
                 return None, 0
             return ("false" if name in self.false_ifs else "true"), 0
         if name in self.switches:
@@ -502,8 +472,12 @@ class _Reader:
             pos = m.end()
             kind = m.lastgroup
             keep_token = visible
-            defining = self.in_definition()
-            if kind == "if" and not defining:
+            if (kind not in ("lbrace", "rbrace") and self.definition_groups
+                    and self.depth > self.definition_depth):
+                # Inside a definition, which LaTeX runs only when the macro
+                # is used, only braces count.
+                kind = None
+            if kind == "if":
                 where = f"{shown}:{n}"
                 frame, used = self._frame(m, code[m.end():], where)
                 if frame is not None:
@@ -514,17 +488,17 @@ class _Reader:
                         re.sub(r"\s+", "", m.group(0)), where))
                     keep_token = visible and frame == "other"
                     pos += used  # the characters that \if compares
-            elif kind == "else" and self.stack and not defining:
+            elif kind == "else" and self.stack:
                 top = self.stack[-1]
                 if top.kind != "other":
                     top.visible = not top.visible
                     keep_token = False
-            elif kind == "fi" and self.stack and not defining:
+            elif kind == "fi" and self.stack:
                 top = self.stack.pop()
                 keep_token = visible and top.kind == "other"
             elif not visible:
                 continue
-            elif kind in _DEFINITION_GROUPS and not defining:
+            elif kind in _DEFINITION_GROUPS:
                 self.definition_groups = _DEFINITION_GROUPS[kind]
                 self.definition_depth = self.depth
                 self.definition_kind = kind
@@ -533,13 +507,13 @@ class _Reader:
                 name, target = m.group("letname"), m.group("lettarget")
                 if name.startswith("if") and target in ("iftrue", "iffalse"):
                     self.switches[name[2:]] = target == "iftrue"
-            elif kind == "newif" and not defining:
+            elif kind == "newif":
                 self.switches[m.group("newname")] = False
             elif kind == "set" and self.depth == 0:
                 name = m.group("setname")
                 if name in self.switches:
                     self.switches[name] = m.group("setval") == "true"
-            elif kind == "begin" and not defining:
+            elif kind == "begin":
                 env = m.group("benv").strip()
                 if env in self.hidden_envs:
                     # The rest of the line is dropped, even after an
@@ -554,21 +528,21 @@ class _Reader:
                     self._emit("".join(kept) + m.group(0), shown, n)
                     self.opaque_env = (env, f"{shown}:{n}")
                     return text[m.end():]
-            elif kind in ("input", "inputbare", "import") and not defining:
+            elif kind in ("input", "inputbare", "import"):
                 self._emit("".join(kept), shown, n)
                 kept = []
                 self._include(m, shown, n, here, bases)
                 continue
-            elif kind == "includeonly" and not defining:
+            elif kind == "includeonly":
                 self.includeonly = {s.strip()
                                     for s in m.group("only").split(",")}
-            elif kind == "package" and not defining:
+            elif kind == "package":
                 for package in m.group("packages").split(","):
                     if package.strip() == "comment":
                         self.line_envs.add("comment")
                     elif package.strip() == "verbatim":
                         self.line_envs.discard("comment")
-            elif kind == "excludecomment" and not defining:
+            elif kind == "excludecomment":
                 env = m.group("excluded").strip()
                 self.hidden_envs.add(env)
                 self.line_envs.add(env)
@@ -615,7 +589,7 @@ class _Reader:
         if path is None:
             self.warnings.append(f"{shown}:{n}: cannot find {name!r}")
             return
-        self.read(path, _display(path, self.root), new_bases, body_only)
+        self.read(path, new_bases, body_only)
 
 
 def _compare_characters(rest: str) -> tuple[str, int]:
@@ -624,16 +598,11 @@ def _compare_characters(rest: str) -> tuple[str, int]:
     uses. As in TeX, spaces right after \\if are skipped, and the end of the
     line counts as a space."""
     stripped = rest.lstrip(" \t")
-    skipped = len(rest) - len(stripped)
-    if not stripped or stripped[0] in "\\{}~":
+    first, second = stripped[:1], stripped[1:2] or " "
+    if not first or first in "\\{}~" or second in "\\{}~":
         return "other", 0
-    second = stripped[1] if len(stripped) > 1 else " "
-    if second in "\\{}~":
-        return "other", 0
-    if second == "\t":
-        second = " "
-    used = skipped + min(len(stripped), 2)
-    return ("true" if stripped[0] == second else "false"), used
+    used = len(rest) - len(stripped) + min(len(stripped), 2)
+    return ("true" if first == second else "false"), used
 
 
 def group_end(text: str, i: int) -> int:
@@ -675,12 +644,13 @@ def _is_document(lines: list[str]) -> bool:
     return False
 
 
-def _document_body(lines: list[str], numbers: list[int]):
-    """The part of a file between \\begin{document} and \\end{document}."""
+def _document_body(lines: list[str]) -> tuple[int, list[str]]:
+    """The part of a file between \\begin{document} and \\end{document}, and
+    the number of its first line."""
     begin = next((i for i, text in enumerate(lines)
                   if BEGIN_DOCUMENT.search(split_comment(text)[0])), None)
     if begin is None:
-        return lines, numbers
+        return 1, lines
     body = lines[begin:]
     body[0] = BEGIN_DOCUMENT.split(body[0], 1)[1]
     for i, text in enumerate(body):
@@ -688,21 +658,16 @@ def _document_body(lines: list[str], numbers: list[int]):
             body[i] = END_DOCUMENT.split(text, 1)[0]
             del body[i + 1:]
             break
-    return body, numbers[begin:begin + len(body)]
+    return begin + 1, body
 
 
 def _resolve(name: str, directories: list[Path],
-             tex_only: bool = False) -> Path | None:
+             tex_only: bool) -> Path | None:
     """The file that \\input{name} reads: like TeX, try name.tex first
     (\\include reads only name.tex)."""
-    for directory in directories:
-        candidates = [directory / (name + ".tex")]
-        if not tex_only:
-            candidates.append(directory / name)
-        for candidate in candidates:
-            if candidate.is_file():
-                return candidate
-    return None
+    names = [name + ".tex"] if tex_only else [name + ".tex", name]
+    return next((d / n for d in directories for n in names
+                 if (d / n).is_file()), None)
 
 
 def _display(path: Path, root: Path) -> str:
@@ -721,7 +686,7 @@ def load(main, false_ifs=(), true_ifs=(), hidden_envs=("comment",)
     """
     main = Path(main).absolute()
     reader = _Reader(main.parent, false_ifs, true_ifs, hidden_envs)
-    reader.read(main, main.name, [])
+    reader.read(main, [])
     for frame in reader.stack:
         state = "keeps" if frame.visible else "hides"
         reader.warnings.append(
@@ -736,7 +701,7 @@ def load(main, false_ifs=(), true_ifs=(), hidden_envs=("comment",)
                     switches)
 
 
-def find_main(path: str | None = None) -> Path:
+def find_main(path: str | None) -> Path:
     """The main file: `path` itself, or main.tex, or the only .tex file in the
     directory that contains \\documentclass."""
     target = Path(path) if path else Path.cwd()

@@ -33,6 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .config import CONFIG_NAME
 from .source import (BEGIN_DOCUMENT, END_DOCUMENT, NOT_CONDITIONALS,
                      OPAQUE_ENVIRONMENTS, _display, split_comment)
 
@@ -1116,7 +1117,7 @@ def build(main: Path, base: str, cfg, *, show_deletions: bool = False,
                 f"changes are not marked. If the document loads it in a way "
                 f"texlens cannot follow (e.g. through a macro), they are "
                 f"missing; if it is not part of the document, add it to "
-                f"[diff] not_in_document in texlens.toml")
+                f"[diff] not_in_document in {CONFIG_NAME}")
 
         main_key = main_rel.as_posix()
         main_file = new_v.files[main_key]

@@ -13,11 +13,11 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from .config import Config, macro_spec
-from .source import (OPAQUE_ENVIRONMENTS, Document, Line,
+from .source import (OPAQUE_ENVIRONMENTS, PACKAGES, Document, Line,
                      empty_inline_verbatim, split_comment)
 
 # Common macros TeXcount 3.1 does not know whose arguments are not counted:
@@ -47,8 +47,7 @@ _NOT_COPIED = {"ignore", "endignore", "insert", "break", "template",
                "newtemplate", "log", "assert"}
 
 _DIRECTIVE = re.compile(r"%+tc:\s*(\w+)", re.I)
-_PACKAGES = re.compile(r"\\(?:usepackage|RequirePackage)\s*(?:\[[^\]]*\])?"
-                       r"\s*\{([^{}]*)\}")
+_PACKAGES = re.compile(PACKAGES)  # the package names are group 1
 _FLOAT_EDGE = re.compile(r"\\(begin|end)\s*\{(?:figure|table|wrapfigure|"
                          r"wraptable|sidewaysfigure|sidewaystable|algorithm)"
                          r"\*?\}")
@@ -68,10 +67,7 @@ class WordCount:
     total: int
     start: str
     stop: str
-    warnings: list[str] = field(default_factory=list)
-
-    def as_dict(self) -> dict:
-        return asdict(self)
+    warnings: list[str]
 
 
 def directive(comment: str) -> str | None:
@@ -108,14 +104,11 @@ def rules(cfg: Config) -> list[str]:
     `cfg.rules` come last, so that they take precedence."""
     out = [f"%TC:envir {env} [] {how}"
            for env, how in sorted(BUILTIN_ENVIRONMENTS.items())]
-    ignore = dict(BUILTIN_IGNORE)
-    for spec in cfg.notes + cfg.ignore:
-        name, n = macro_spec(spec)
-        ignore[name] = n
+    ignore = {**BUILTIN_IGNORE,
+              **dict(map(macro_spec, cfg.notes + cfg.ignore))}
     for name, n in ignore.items():
         out.append(f"%TC:macro \\{name} [{','.join(['ignore'] * n)}]")
-    for spec in cfg.changes:
-        name, n = macro_spec(spec)
+    for name, n in map(macro_spec, cfg.changes):
         out.append(f"%TC:macro \\{name} [{','.join(['text'] * n)}]")
     for name, n in cfg.words.items():
         out.append(f"%TC:macroword \\{name} {n}")
@@ -131,18 +124,15 @@ def preamble_settings(doc: Document) -> list[str]:
     """What TeXcount needs from the preamble: its %TC: instructions, and the
     packages it loads (TeXcount has rules for some, such as xcolor's
     \\textcolor and hyperref's \\href)."""
-    out = []
-    for line in doc.slice((0, 0), doc.begin_document()):
+    preamble, out = doc.preamble(), []
+    for line in preamble.lines:
         comment = "" if line.opaque else split_comment(line.text)[1]
         tag = directive(comment)
         if tag is not None and tag not in _NOT_COPIED:
             out.append(comment.strip())
-    packages = []
-    for m in _PACKAGES.finditer(doc.preamble().masked):
-        for name in m.group(1).split(","):
-            name = name.strip()
-            if name and name not in packages:
-                packages.append(name)
+    packages = dict.fromkeys(  # in order, without repeats
+        name for m in _PACKAGES.finditer(preamble.masked)
+        for name in map(str.strip, m.group(1).split(",")) if name)
     if packages:
         out.append(r"\usepackage{" + ",".join(packages) + "}")
     return out
@@ -150,30 +140,29 @@ def preamble_settings(doc: Document) -> list[str]:
 
 def counted_range(doc: Document, cfg: Config):
     """(start, stop, start marker, stop marker) of the counted text."""
-    begin = doc.begin_document()
-    start = doc.find(cfg.start, begin)
-    start_marker = _marker_at(doc, start, cfg.start) if start else None
-    if start is None:
-        start, start_marker = begin, r"\begin{document}"
-        if not doc.has_begin_document():
-            start_marker = "start of file"
-    stop = doc.find(cfg.stop, start)
-    stop_marker = _marker_at(doc, stop, cfg.stop) if stop else None
-    if stop is None:
-        stop, stop_marker = (len(doc.lines), 0), "end of file"
+    begin = doc.begin_document()  # (0, 0) if there is no \begin{document}
+    start, start_marker = _find(doc, cfg.start, begin) or (
+        begin, r"\begin{document}" if begin != (0, 0) else "start of file")
+    stop, stop_marker = _find(doc, cfg.stop, start) or (
+        (len(doc.lines), 0), "end of file")
     return start, stop, start_marker, stop_marker
 
 
-def _marker_at(doc: Document, pos, markers) -> str:
+def _find(doc: Document, markers, start):
+    """(position, marker) of the first of `markers` in code from `start` on,
+    or None. If several markers start there, the longest one."""
+    pos = doc.find(markers, start)
+    if pos is None:
+        return None
     code = split_comment(doc.lines[pos[0]].text)[0][pos[1]:]
-    for m in sorted(markers, key=len, reverse=True):
-        if code.startswith(m):
-            return m
-    return markers[0]
+    return pos, max((m for m in markers if code.startswith(m)), key=len,
+                    default=markers[0])
 
 
-def ignore_warnings(lines: list[Line]) -> list[str]:
-    """%TC:ignore regions that hide text outside figures and tables."""
+def ignore_warnings(lines: list[Line]) -> tuple[list[str], bool]:
+    """Warnings for %TC:ignore regions that hide text outside figures and
+    tables, and whether a region is still open after `lines` (TeXcount's
+    regions do not nest)."""
     warnings, start, buffer = [], None, []
     for line in lines:
         if line.opaque:
@@ -192,7 +181,7 @@ def ignore_warnings(lines: list[Line]) -> list[str]:
                     f"{start.file}:{start.lineno}: %TC:ignore hides about "
                     f"{words} words outside figures and tables")
             start = None
-    return warnings
+    return warnings, start is not None
 
 
 def _prose_words(text: str) -> int:
@@ -209,35 +198,25 @@ def _prose_words(text: str) -> int:
                 pos = m.end()
     if depth == 0:
         parts.append(text[pos:])
-    text = re.sub(r"\\[A-Za-z@]+\*?|[{}$]", " ", " ".join(parts))
+    text = re.sub(r"\\[A-Za-z@]+", " ", " ".join(parts))
     return len(re.findall(r"[A-Za-z]{2,}", text))
-
-
-def _ends_in_ignore(lines: list[Line]) -> bool:
-    """Whether a %TC:ignore region is still open after `lines`."""
-    ignoring = False  # TeXcount's ignore regions do not nest
-    for line in lines:
-        tag = None if line.opaque else directive(split_comment(line.text)[1])
-        if tag == "ignore":
-            ignoring = True
-        elif tag == "endignore":
-            ignoring = False
-    return ignoring
 
 
 def flatten(doc: Document, cfg: Config):
     """The text for TeXcount: settings from the preamble, the rules for the
-    paper's macros, and the counted range of the compiled text."""
+    paper's macros, and the counted range of the compiled text. Returns it
+    with the warnings about %TC:ignore regions and the range's markers."""
     start, stop, start_marker, stop_marker = counted_range(doc, cfg)
     lines = doc.slice(start, stop)
     body = [line.text if line.opaque else empty_inline_verbatim(line.text)
             for line in lines]
-    if _ends_in_ignore(lines):  # e.g. a %TC:ignore just before \bibliography
+    warnings, ignoring = ignore_warnings(lines)
+    if ignoring:  # e.g. a %TC:ignore just before \bibliography
         body.append("%TC:endignore")
     text = "\n".join(preamble_settings(doc) + rules(cfg)
                      + [r"\begin{document}"] + body
                      + [r"\end{document}", ""])
-    return text, lines, start_marker, stop_marker
+    return text, warnings, start_marker, stop_marker
 
 
 _FIELDS = {
@@ -255,7 +234,7 @@ def count_words(doc: Document, cfg: Config, texcount: str | None = None,
         raise FileExistsError(f"{keep} is a file of the paper; save the "
                               f"flattened text under another name")
     command = texcount_command(texcount)
-    text, lines, start_marker, stop_marker = flatten(doc, cfg)
+    text, ignored, start_marker, stop_marker = flatten(doc, cfg)
     if keep is not None:
         Path(keep).write_text(text, encoding="utf-8")
     with tempfile.TemporaryDirectory() as tmp:
@@ -268,11 +247,10 @@ def count_words(doc: Document, cfg: Config, texcount: str | None = None,
         raise TeXcountError(f"TeXcount failed:\n{result.stdout}"
                             f"{result.stderr}")
     out = result.stdout
-    counts = {key: 0 for key in _FIELDS.values()}
-    for label, value in re.findall(r"^(.+?): (\d+)\s*$", out, re.M):
-        if label.strip() in _FIELDS:
-            counts[_FIELDS[label.strip()]] = int(value)
-    warnings = list(doc.warnings) + ignore_warnings(lines)
+    found = {label.strip(): value
+             for label, value in re.findall(r"^(.+?): (\d+)\s*$", out, re.M)}
+    counts = {key: int(found.get(label, 0)) for label, key in _FIELDS.items()}
+    warnings = doc.warnings + ignored
     errors = re.search(r"\(errors:(\d+)\)", out)
     if errors:
         details = [line.strip() for line in out.splitlines()

@@ -83,14 +83,6 @@ def _toml(path: Path) -> dict:
         raise ConfigError(f"{path}: {e}")
 
 
-_SCHEMA = {
-    "macros": {"notes", "changes", "ignore", "words", "rules"},
-    "conditionals": {"false", "true", "hidden_environments"},
-    "count": {"start", "stop", "footnotes", "captions", "math"},
-    "diff": {"not_in_document", "unmarked"},
-}
-
-
 def _list(value, where: str) -> list[str]:
     if not (isinstance(value, list) and all(isinstance(v, str)
                                             for v in value)):
@@ -102,6 +94,48 @@ def _bool(value, where: str) -> bool:
     if not isinstance(value, bool):
         raise ConfigError(f"{where} must be true or false")
     return value
+
+
+def _macros(value, where: str) -> list[str]:
+    return [macro_name(n) for n in _list(value, where)]
+
+
+def _conditionals(value, where: str) -> list[str]:
+    return [conditional_name(n) for n in _list(value, where)]
+
+
+def _table(valid, expected: str):
+    """A reader of tables that map macro names to values."""
+    def read(value, where: str) -> dict:
+        if not isinstance(value, dict) or not all(map(valid, value.values())):
+            raise ConfigError(f"[{where}] must map names to {expected}")
+        return {macro_name(k, with_count=False): v for k, v in value.items()}
+    return read
+
+
+def _word_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and value >= 0
+
+
+# The keys of each section, in the order they are read: the Config field
+# that each one sets, and how its value is read.
+_SCHEMA = {
+    "macros": {"notes": ("notes", _macros), "changes": ("changes", _macros),
+               "ignore": ("ignore", _macros),
+               "words": ("words", _table(_word_count, "word counts")),
+               "rules": ("rules", _table(lambda v: isinstance(v, str),
+                                         "TeXcount rules such as "
+                                         "\"[text,ignore]\""))},
+    "conditionals": {"false": ("false_ifs", _conditionals),
+                     "true": ("true_ifs", _conditionals),
+                     "hidden_environments": ("hidden_environments", _list)},
+    "count": {"start": ("start", _list), "stop": ("stop", _list),
+              "footnotes": ("footnotes", _bool),
+              "captions": ("captions", _bool), "math": ("math", _bool)},
+    "diff": {"not_in_document": ("diff_not_in_document", _list),
+             "unmarked": ("diff_unmarked", _list)},
+}
 
 
 def load_config(path: Path | None) -> Config:
@@ -117,54 +151,18 @@ def load_config(path: Path | None) -> Config:
     for section, values in data.items():
         if section not in _SCHEMA or not isinstance(values, dict):
             raise ConfigError(f"{path.name}: unknown section [{section}]")
-        unknown = set(values) - _SCHEMA[section]
+        unknown = set(values) - set(_SCHEMA[section])
         if unknown:
             raise ConfigError(f"{path.name}: unknown key(s) in [{section}]: "
                               + ", ".join(sorted(unknown)))
-    macros = data.get("macros", {})
-    for key in ("notes", "changes", "ignore"):
-        if key in macros:
-            extra = [macro_name(n) for n in _list(macros[key],
-                                                  f"macros.{key}")]
-            setattr(cfg, key, _merge(getattr(cfg, key), extra))
-    if "words" in macros:
-        words = macros["words"]
-        if not isinstance(words, dict) or not all(
-                isinstance(v, int) and not isinstance(v, bool) and v >= 0
-                for v in words.values()):
-            raise ConfigError("[macros.words] must map names to word counts")
-        cfg.words.update({macro_name(k, with_count=False): v
-                          for k, v in words.items()})
-    if "rules" in macros:
-        rules = macros["rules"]
-        if not isinstance(rules, dict) or not all(
-                isinstance(v, str) for v in rules.values()):
-            raise ConfigError("[macros.rules] must map names to TeXcount "
-                              "rules such as \"[text,ignore]\"")
-        cfg.rules.update({macro_name(k, with_count=False): v
-                          for k, v in rules.items()})
-    conditionals = data.get("conditionals", {})
-    if "false" in conditionals:
-        cfg.false_ifs = [conditional_name(n) for n in _list(
-            conditionals["false"], "conditionals.false")]
-    if "true" in conditionals:
-        cfg.true_ifs = [conditional_name(n) for n in _list(
-            conditionals["true"], "conditionals.true")]
-    if "hidden_environments" in conditionals:
-        cfg.hidden_environments = _list(
-            conditionals["hidden_environments"],
-            "conditionals.hidden_environments")
-    count = data.get("count", {})
-    for key in ("start", "stop"):
-        if key in count:
-            setattr(cfg, key, _list(count[key], f"count.{key}"))
-    for key in ("footnotes", "captions", "math"):
-        if key in count:
-            setattr(cfg, key, _bool(count[key], f"count.{key}"))
-    diff = data.get("diff", {})
-    for key in ("not_in_document", "unmarked"):
-        if key in diff:
-            setattr(cfg, f"diff_{key}", _list(diff[key], f"diff.{key}"))
+    for section, keys in _SCHEMA.items():
+        values = data.get(section, {})
+        for key, (name, read) in keys.items():
+            if key in values:
+                value = read(values[key], f"{section}.{key}")
+                if read is _macros:  # macro lists add to the defaults
+                    value = _merge(getattr(cfg, name), value)
+                setattr(cfg, name, value)
     return cfg
 
 
@@ -185,11 +183,9 @@ def _merge(base: list[str], extra: list[str]) -> list[str]:
 def validate(cfg: Config) -> Config:
     """Reject settings that contradict each other."""
     categories: dict[str, list[str]] = {}
-    for key in ("notes", "changes", "ignore"):
-        for spec in getattr(cfg, key):
+    for key in ("notes", "changes", "ignore", "rules"):
+        for spec in getattr(cfg, key):  # the names of the rules
             categories.setdefault(macro_spec(spec)[0], []).append(key)
-    for name in cfg.rules:
-        categories.setdefault(name, []).append("rules")
     for name, keys in categories.items():
         if len(keys) > 1:
             raise ConfigError(
@@ -227,11 +223,7 @@ def apply_overrides(cfg: Config, args) -> Config:
         cfg.false_ifs = _merge(cfg.false_ifs, [conditional_name(item)])
     for item in getattr(args, "true_if", None) or []:
         cfg.true_ifs = _merge(cfg.true_ifs, [conditional_name(item)])
-    if getattr(args, "start", None):
-        cfg.start = args.start
-    if getattr(args, "stop", None):
-        cfg.stop = args.stop
-    for key in ("footnotes", "captions", "math"):
+    for key in ("start", "stop", "footnotes", "captions", "math"):
         value = getattr(args, key, None)
         if value is not None:
             setattr(cfg, key, value)
