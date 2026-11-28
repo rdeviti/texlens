@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from .source import CodeText, group_end
 
 _BRACE = re.compile(r"\\.|[{}]", re.S)
-MACRO_NAME = re.compile(r"\\([A-Za-z@]+)")  # a control word: \name
+# A control word, \name (the name is group 1), or \\. The \\ comes first, so
+# that \\name is read as TeX reads it: a line break, then text.
+MACRO_NAME = re.compile(r"\\\\|\\([A-Za-z@]+)")
 
 
 def match_braces(text: str) -> dict[int, int]:
@@ -182,7 +184,7 @@ def simple_macros(text: str) -> dict[str, str]:
     return out
 
 
-_CMD_BEFORE_GROUP = re.compile(r"\\[A-Za-z@]+\*?\s*(?=\{)")
+_CMD_BEFORE_GROUP = re.compile(r"(\\\\)|\\[A-Za-z@]+\*?\s*(?=\{)")  # or \\
 _CLEANUP = re.compile(r"\\\\|\\([{}%&$#_])|\\,|~|[{}]")
 # What the matches of _CLEANUP become: \% gives %, and { or } nothing.
 _CLEANED = {"\\\\": "\\\\", "\\,": " ", "~": " "}
@@ -192,15 +194,15 @@ def plain(text: str, simple: dict[str, str] | None = None) -> str:
     """Readable one-line version of LaTeX text (light cleanup only): macros
     in `simple` are expanded, and other macros before a {...} group are
     dropped, keeping the group's text."""
-    if simple:
+    if simple:  # \\ has no name, so it stays
         text = MACRO_NAME.sub(lambda m: simple.get(m[1], m[0]), text)
-    text = _CMD_BEFORE_GROUP.sub("", text).replace("}{", "} {")
+    text = _CMD_BEFORE_GROUP.sub(r"\1", text).replace("}{", "} {")
     text = _CLEANUP.sub(lambda m: m[1] or _CLEANED.get(m[0], ""), text)
     return " ".join(text.split())
 
 
 LEVELS = {"chapter": 0, "section": 1, "subsection": 2, "subsubsection": 3}
-_HEADING = re.compile(r"\\(chapter|section|subsection|subsubsection)"
+_HEADING = re.compile(r"\\\\|\\(chapter|section|subsection|subsubsection)"
                       r"(?![A-Za-z@])(\*?)|\\appendix(?![A-Za-z@])|"
                       r"\\(begin|end)\s*\{abstract\}")
 
@@ -217,9 +219,13 @@ def headings(code: CodeText, simple: dict[str, str] | None = None
     Abstract boundaries are included as pseudo-headings."""
     text = code.masked
     braces = match_braces(text)
-    top = 0 if re.search(r"\\chapter(?![A-Za-z@])\*?\s*[\[{]", text) else 1
+    # A \chapter after an even number of backslashes (\\chapter is text).
+    top = 0 if re.search(r"(?<!\\)(?:\\\\)*\\chapter(?![A-Za-z@])\*?\s*[\[{]",
+                         text) else 1
     counters, appendix, out = [0] * len(LEVELS), False, []
     for m in _HEADING.finditer(text):
+        if m.group(0) == "\\\\":  # a line break, as in \\section
+            continue
         if m.group(0).startswith(r"\appendix"):
             appendix, counters = True, [0] * len(LEVELS)
             continue
@@ -261,6 +267,6 @@ def section_at(heads: list[Heading], pos: int) -> str:
 
 def word_estimate(text: str) -> int:
     """Rough number of words in LaTeX text (for summaries, not the count)."""
-    text = re.sub(r"\\[A-Za-z@]+", " ", text)
+    text = re.sub(r"\\\\|\\[A-Za-z@]+", " ", text)  # line breaks and macros
     text = re.sub(r"\$[^$]*\$", " ", text)
     return len(re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", text))

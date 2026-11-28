@@ -1,7 +1,8 @@
 import unittest
 
 from texlens.config import Config
-from texlens.latex import definitions, find_calls, headings, plain, read_group
+from texlens.latex import (definitions, find_calls, headings, plain,
+                           read_group, word_estimate)
 from texlens.listing import entries, macros
 from texlens.source import load
 
@@ -38,6 +39,13 @@ class HelpersTest(unittest.TestCase):
         self.assertEqual(plain(r"\{x\} 50\% \textcolor{red}{y}"),
                          "{x} 50% red y")
 
+    def test_line_break_before_letters(self):
+        # \\sys is a line break and then the letters "sys", as in TeX.
+        self.assertEqual(plain(r"a\\sys b \\\sys", {"sys": "Foo"}),
+                         r"a\\sys b \\Foo")
+        self.assertEqual(plain(r"a\\textbf{x}"), r"a\\textbfx")
+        self.assertEqual(word_estimate(r"a\\b \emph{c} d"), 4)
+
     def test_definitions(self):
         found = {d.name: (d.args, d.optional, d.body) for d in definitions(
             r"\newcommand{\a}[2][x]{A#2} \def\b#1.{B}"
@@ -56,6 +64,14 @@ class HeadingTest(ProjectCase):
         labels = [h.label for h in headings(load(main).body())]
         self.assertEqual(labels, ["1 A", "1.1 B", "C", "2 D", "2.1 E",
                                   "A F", "A.1 G"])
+
+    def test_line_break_before_a_heading_name(self):
+        # x\\section{B} is a line break and then text, not a section.
+        main = self.project({"main.tex": (
+            "\\begin{document}\nx\\\\chapter{Z}\n\\section{A}\n"
+            "x\\\\section{B}\n\\\\\\section{C}\n\\end{document}\n")})
+        labels = [h.label for h in headings(load(main).body())]
+        self.assertEqual(labels, ["1 A", "2 C"])
 
 
 class ListingTest(ProjectCase):

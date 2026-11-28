@@ -307,7 +307,7 @@ def _conditional(text, m, out, ctx, depth) -> int:
         return k
     level, branch_end = 1, None
     for word in MACRO_NAME.finditer(text, i):
-        w = word.group(1)
+        w = word.group(1) or ""  # "" for \\, so that \\fi is not \fi
         if w.startswith("if") and w not in ctx.macros \
                 and w not in ARGUMENT_IFS:
             level += 1

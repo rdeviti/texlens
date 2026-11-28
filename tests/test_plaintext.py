@@ -120,6 +120,13 @@ class ConditionalTest(AbstractCase):
         self.check("\\x.", "DVI.", warnings=[], preamble=preamble,
                    cfg=Config(false_ifs=["ifpdf"]))
 
+    def test_line_break_before_fi(self):
+        # In \ifmmode x\\fi y\fi, the \\ is a line break: only the second
+        # \fi ends the conditional.
+        self.check("A \\ifmmode x\\\\fi y\\fi B", "A B", warnings=[
+            "\\ifmmode: texlens cannot evaluate this conditional; its text "
+            "is left out"])
+
     def test_unknown_conditionals(self):
         preamble = ("\\newcommand{\\x}{\\ifcustom One\\else Two\\fi}\n"
                     "\\newcommand{\\y}{\\ifx\\a\\b Three\\fi}\n")
