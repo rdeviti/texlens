@@ -434,9 +434,14 @@ In the text files:
   `i. ` in nested lists), indented by level.
 - **Formulas** in display, as in `\begin{equation}` or `\begin{align}`, are
   on lines of their own, one per row, with the number of their label:
-  `E = mc² (3)`. As in the abstract, texlens writes simple math as text, and
-  keeps other math as LaTeX, with a warning:
-  `\[v_i = \frac{d_i}{t_i}\] (1.2)`.
+  `E = mc² (3)`.
+- **Math** is written as text where texlens can: it expands your macros in
+  it, and writes symbols, letters such as 𝒜 and ℝ, simple fractions and
+  roots, and scripts, in Unicode where Unicode has them and with `_` and `^`
+  where it does not: `$\frac{d_i}{t_i}$` gives `d_i/t_i`, and with
+  `\newcommand{\nshell}{n_{\mathrm{shell}}}`, `$\sqrt{\nshell}$` gives
+  `√n_shell`. Other math, such as an `array`, stays LaTeX, with your macros
+  expanded so that it reads on its own, and a warning.
 - **Figures and tables** are left out, but their captions are kept as
   paragraphs, as in `Figure 1.1: A shell.`, followed by the captions of
   their subfigures, as in `(a) A spiral.`
@@ -446,7 +451,9 @@ In the text files:
   `Lemma 2.1 (Shells).`
 - **References and citations** print what the PDF shows: `\ref` the number,
   `\eqref` the number in parentheses, `\pageref` the page, `\cite` and
-  natbib's `\citep` the labels in brackets, as in `[2, 5]`, and natbib's
+  natbib's `\citep` the labels in brackets, as in `[2, 5]` (sorted, compressed
+  as in `[3–6]`, or separated by semicolons, as natbib's options or the cite
+  package ask), and natbib's
   `\citet` the authors and the label. `\autoref`, and cleveref's `\cref`
   and `\Cref`, add the name of what they refer to, as hyperref and cleveref
   name it: `section 2`, or `Section 2` with cleveref's `capitalise` option,
@@ -586,7 +593,9 @@ As LaTeX does, texlens skips:
 - the files that `\includeonly` leaves out.
 
 To find all the text, texlens follows `\input`, `\include`, `\subfile`,
-`\import`, and `\subimport`. Of an included file that is a document of its
+`\import`, and `\subimport`, also when a path uses a macro, as
+`\input{\shared/method}` with `\newcommand{\shared}{../shared-text}`. Of an
+included file that is a document of its
 own (with the standalone or subfiles packages), it keeps only the text
 between `\begin{document}` and `\end{document}`. It leaves verbatim text,
 such as `\verb` and the content of `verbatim`, `lstlisting`, `minted`, and
@@ -647,9 +656,10 @@ For everything else, TeXcount's own rules apply.
   from the `.aux` file instead, if there is one.
 - **Plain text.** `texlens text` prints natbib's citations as numbers, as
   `[1]`, also with author-year styles, and leaves out those of biblatex's
-  author-year styles. It lists references and citations one by one, as
+  author-year styles. It lists references one by one, as
   `sections 1, 2 and 3` where cleveref prints `sections 1 to 3`. It numbers
-  only the formulas that have a label, and only with a `.aux` file. A
+  only the formulas that have a label, and only with a `.aux` file, and it
+  keeps math such as arrays and sums with limits as LaTeX. A
   heading that one of your macros prints, as with
   `\newcommand{\mychapter}[1]{\chapter{#1}}`, is not numbered and does not
   start a file.
@@ -665,7 +675,8 @@ python -m unittest discover -s tests -t .
 The tests cover:
 
 - **reading a project:** following `\input`, `\include` (with
-  `\includeonly`), `\subfile`, `\import`, and `\subimport`; missing,
+  `\includeonly`), `\subfile`, `\import`, and `\subimport`, also with
+  macros in their paths; missing,
   self-including, and deeply nested files; line endings and encodings;
   comments and escaped `%` signs; all the conditionals above, nested,
   declared, unclosed, or inside macro definitions, and macros that only look
@@ -696,8 +707,10 @@ The tests cover:
   cleveref fields, natbib citations, and the `.aux` files of included
   chapters) and biblatex's `.bbl` files; references and citations as LaTeX,
   hyperref, cleveref, natbib, and biblatex print them, also in refsections,
-  and citations without a number left out; headings, lists, display math,
-  floats and their captions, theorems, footnotes, and the title page;
+  with natbib's options, and for labels without a number, and citations
+  without a number left out; math with the paper's macros, as text or as
+  LaTeX; headings, lists, display math, floats and their captions,
+  theorems, footnotes, the title page, and commands that print nothing;
   chapters, appendices, parts, and front matter, numbered from the table of
   contents; missing and out-of-date `.aux` files; file names, and never
   overwriting the paper's files; and, with LaTeX, a paper compiled with

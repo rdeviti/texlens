@@ -74,6 +74,31 @@ class InputTest(ProjectCase):
             "chap/three.tex": "3\n"})
         self.assertEqual(visible(load(main)), "1 2 3")
 
+    def test_paths_with_macros(self):
+        # As LaTeX does, \input{\shared/moss} expands \shared, also in the
+        # directory of \import and when a macro uses another one.
+        top = self.tempdir()
+        self.write(top, {
+            "paper/main.tex": (
+                "\\newcommand{\\shared}{../shared}\n"
+                "\\providecommand*{\\shared}{nope}\n"
+                "\\def\\notes{\\shared/notes}\n"
+                "\\input{\\shared/moss}\n\\import{\\shared/}{rain.tex}\n"
+                "\\input{\\notes{}/snails}\n\\input{\\unknown/x}\n"),
+            "shared/moss.tex": "Moss\n",
+            "shared/rain.tex": "Rain\n\\input{drops}\n",
+            "shared/drops.tex": "Drops\n",
+            "shared/notes/snails.tex": "Snails\n"})
+        doc = load(top / "paper" / "main.tex")
+        self.assertEqual([f.relative_to(top.resolve()).as_posix()
+                          for f in doc.files],
+                         ["paper/main.tex", "shared/moss.tex",
+                          "shared/rain.tex", "shared/drops.tex",
+                          "shared/notes/snails.tex"])
+        self.assertTrue(visible(doc).endswith("Moss Rain Drops Snails"))
+        self.assertEqual(doc.warnings,
+                         ["main.tex:7: cannot find '\\\\unknown/x'"])
+
     def test_missing_file_is_reported(self):
         doc = load(self.project({"main.tex": "A\n\\input{nope}\n"}))
         self.assertEqual(visible(doc), "A")

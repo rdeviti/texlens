@@ -90,10 +90,12 @@ _TOKEN = re.compile(r"""(?=[\\{}])(?:
   | (?P<fi>\\fi(?![A-Za-z@]))
   | (?P<set>\\(?P<setname>[A-Za-z@]+?)(?P<setval>true|false)(?![A-Za-z@]))
   | (?P<begin>\\begin\s*\{(?P<benv>[^{}]*)\})
-  | (?P<input>\\(?P<icmd>input|include|subfile)\s*\{(?P<ipath>[^{}]*)\})
+  | (?P<input>\\(?P<icmd>input|include|subfile)\s*
+       \{(?P<ipath>(?:[^{}]|\{[^{}]*\})*)\})
   | (?P<inputbare>\\input\s+(?P<ibare>[^\s{}\\%]+))
   | (?P<import>\\(?P<isub>sub)?(?:import|inputfrom|includefrom)\s*
-       \{(?P<idir>[^{}]*)\}\s*\{(?P<ifile>[^{}]*)\})
+       \{(?P<idir>(?:[^{}]|\{[^{}]*\})*)\}\s*
+       \{(?P<ifile>(?:[^{}]|\{[^{}]*\})*)\})
   | (?P<includeonly>\\includeonly\s*\{(?P<only>[^{}]*)\})
   | (?P<package>""" + PACKAGES + r""")
   | (?P<excludecomment>\\excludecomment\s*\{(?P<excluded>[^{}]*)\})
@@ -101,6 +103,16 @@ _TOKEN = re.compile(r"""(?=[\\{}])(?:
   | (?P<lbrace>\{)
   | (?P<rbrace>\})
 )""", re.X)
+
+# A macro without arguments and without groups in its body, as the paths of
+# included files often are: \newcommand{\paperroot}{../paper}, or
+# \def\notes{\paperroot/notes}.
+_PATH_MACRO = re.compile(
+    r"\\(?:(?P<provide>providecommand)|(?:re)?newcommand|DeclareRobustCommand"
+    r"|[gex]?def)\*?\s*(?:\{\s*\\(?P<n1>[A-Za-z@]+)\s*\}|\\(?P<n2>[A-Za-z@]+))"
+    r"\s*\{(?P<body>[^{}#%]*)\}")
+# A macro in a path: TeX drops the spaces after its name, and {} ends it.
+_PATH_NAME = re.compile(r"\\([A-Za-z@]+)(?:\{\}|[ \t]*)")
 
 BEGIN_DOCUMENT = re.compile(r"\\begin\s*\{document\}")
 END_DOCUMENT = re.compile(r"\\end\s*\{document\}")
@@ -307,6 +319,10 @@ class _Reader:
         self.lines: list[Line] = []
         self.warnings: list[str] = []
         self.warned: set[str] = set()  # conditionals that take arguments
+        # Macros without arguments whose body is plain text, as in
+        # \newcommand{\paperroot}{../paper}: name -> body, for the paths of
+        # included files.
+        self.paths: dict[str, str] = {}
 
     def visible(self) -> bool:
         return self.hidden_env is None and all(f.visible for f in self.stack)
@@ -499,6 +515,13 @@ class _Reader:
             elif not visible:
                 continue
             elif kind in _DEFINITION_GROUPS:
+                simple = _PATH_MACRO.match(code, m.start())
+                if simple:  # as \newcommand{\paperroot}{../paper}
+                    name = simple.group("n1") or simple.group("n2")
+                    if simple.group("provide"):
+                        self.paths.setdefault(name, simple.group("body"))
+                    else:
+                        self.paths[name] = simple.group("body")
                 self.definition_groups = _DEFINITION_GROUPS[kind]
                 self.definition_depth = self.depth
                 self.definition_kind = kind
@@ -562,17 +585,28 @@ class _Reader:
         self._emit("".join(kept), shown, n)
         return ""
 
+    def _expand(self, path: str) -> str:
+        """A path with the macros of self.paths replaced, as LaTeX does in
+        \\input{\\paperroot/intro}."""
+        for _ in range(5):  # macros may use other macros
+            new = _PATH_NAME.sub(lambda m: self.paths.get(m.group(1),
+                                                          m.group(0)), path)
+            if new == path:
+                break
+            path = new
+        return path.strip()
+
     def _include(self, m, shown: str, n: int, here: Path, bases: list[Path]):
         kind = m.lastgroup
         body_only = tex_only = False
         if kind == "import":
-            directory = m.group("idir").strip()
-            name = m.group("ifile").strip()
+            directory = self._expand(m.group("idir"))
+            name = self._expand(m.group("ifile"))
             base = (here if m.group("isub") else self.root) / directory
             candidates, new_bases = [base], [base]
         else:
-            name = (m.group("ipath") if kind == "input"
-                    else m.group("ibare")).strip()
+            name = self._expand(m.group("ipath") if kind == "input"
+                                else m.group("ibare"))
             command = m.group("icmd") if kind == "input" else "input"
             if (command == "include" and self.includeonly is not None
                     and name not in self.includeonly):

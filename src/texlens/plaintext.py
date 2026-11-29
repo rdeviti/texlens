@@ -160,7 +160,9 @@ BODY_DROPPED = {
     "authornote": 1, "authornotemark": 0, "linenumbers": 0, "date": 1,
     "nolinenumbers": 0, "phantomsection": 0, "doublespacing": 0,
     "onehalfspacing": 0, "singlespacing": 0, "raggedbottom": 0,
-    "flushbottom": 0,
+    "flushbottom": 0, "rule": 2, "afterpage": 1, "begingroup": 0,
+    "endgroup": 0, "cftsetrmarg": 1, "cftsetpnumwidth": 1,
+    "cftsetindents": 3,
 }
 # Floats, by the name that their captions print, as in "Figure 1: ...",
 # and the list in the .aux file that numbers their captions.
@@ -342,6 +344,8 @@ def _control_symbol(text, i, out, ctx, depth) -> int:
     if symbol in ACCENTS:
         return _accent(text, i + 2, symbol, out, ctx, depth)
     out.append(ESCAPES.get(symbol, symbol))
+    if symbol == "!" and ctx.body and text[i + 2:i + 3] in ("~", " "):
+        return i + 3  # a negative space takes back the space after it
     return i + 2
 
 
@@ -380,6 +384,8 @@ def _scripts(m) -> str:
 def _math(content: str, source: str, ctx: _Context) -> str:
     """Math as text, as in O(n²) for $O(n^2)$, if texlens can write it;
     else the LaTeX source, with a warning."""
+    if ctx.body:
+        return _body_math(content, source, ctx)
     text = re.sub(r"\^\s*(?:\\circ|\{\s*\\circ\s*\})", "°", content)
     text = _MATH_TEXT.sub(r"\1", text)
     text = re.sub(r"(?<!\\)([_^])\s*(?:\{([^{}]*)\}|([^\s{}\\]))", _scripts,
@@ -399,6 +405,209 @@ def _math(content: str, source: str, ctx: _Context) -> str:
                                                      r"\\circ)", content):
         ctx.formatted(source)
     return text
+
+
+# Math in the body (texlens text) is written as text more often than in the
+# abstract: the paper's macros are expanded, and these symbols, letters,
+# accents, simple fractions and roots, and scripts that Unicode lacks (as
+# n_shell) are written too. Math that stays LaTeX has its macros expanded.
+BODY_MATH_SYMBOLS = {
+    **MATH_SYMBOLS,
+    "ell": "ℓ", "perp": "⊥", "bot": "⊥", "top": "⊤", "oplus": "⊕",
+    "otimes": "⊗", "odot": "⊙", "lceil": "⌈", "rceil": "⌉", "lfloor": "⌊",
+    "rfloor": "⌋", "langle": "⟨", "rangle": "⟩", "llbracket": "⟦",
+    "rrbracket": "⟧", "mid": "|", "vert": "|", "Vert": "‖", "lvert": "|",
+    "rvert": "|", "lVert": "‖", "rVert": "‖", "neg": "¬",
+    "lnot": "¬", "wedge": "∧", "land": "∧", "vee": "∨", "lor": "∨",
+    "subseteq": "⊆", "supset": "⊃", "supseteq": "⊇", "notin": "∉",
+    "ni": "∋", "setminus": "∖", "emptyset": "∅", "varnothing": "∅",
+    "equiv": "≡", "cong": "≅", "gets": "←", "mapsto": "↦",
+    "Leftarrow": "⇐", "Leftrightarrow": "⇔", "iff": "⟺", "implies": "⟹",
+    "longrightarrow": "⟶", "uparrow": "↑", "downarrow": "↓",
+    "prime": "′", "partial": "∂", "nabla": "∇", "sum": "∑", "prod": "∏",
+    "int": "∫", "star": "⋆", "ast": "∗", "bullet": "•", "dagger": "†",
+    "vdots": "⋮", "ddots": "⋱", "colon": ":", "div": "÷", "upsilon": "υ",
+    "varrho": "ϱ", "vartheta": "ϑ", "varsigma": "ς", "Upsilon": "Υ",
+    "aleph": "ℵ", "hbar": "ℏ", "nexists": "∄", "Pr": "Pr", "det": "det",
+    "lim": "lim", "sup": "sup", "inf": "inf", "arg": "arg", "deg": "deg",
+    "dim": "dim", "gcd": "gcd", "mod": "mod", "bmod": "mod", "sin": "sin",
+    "cos": "cos", "tan": "tan", "lg": "lg", "quad": " ", "qquad": " ",
+}
+_SCRIPT_LETTERS = dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                           "𝒜ℬ𝒞𝒟ℰℱ𝒢ℋℐ𝒥𝒦ℒℳ𝒩𝒪𝒫𝒬ℛ𝒮𝒯𝒰𝒱𝒲𝒳𝒴𝒵"))
+_DOUBLE_STRUCK = dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+                          "𝔸𝔹ℂ𝔻𝔼𝔽𝔾ℍ𝕀𝕁𝕂𝕃𝕄ℕ𝕆ℙℚℝ𝕊𝕋𝕌𝕍𝕎𝕏𝕐ℤ𝟘𝟙𝟚𝟛𝟜𝟝𝟞𝟟𝟠𝟡"))
+_MATH_FONTS = {"mathcal": _SCRIPT_LETTERS, "mathscr": _SCRIPT_LETTERS,
+               "mathbb": _DOUBLE_STRUCK, "mathds": _DOUBLE_STRUCK,
+               "mathbbm": _DOUBLE_STRUCK}
+_MATH_ACCENTS = {"hat": "\u0302", "widehat": "\u0302", "bar": "\u0304",
+                 "overline": "\u0305", "tilde": "\u0303",
+                 "widetilde": "\u0303", "vec": "\u20d7", "dot": "\u0307",
+                 "ddot": "\u0308"}
+_MATH_LETTER = r"\s*(?:\{\s*([A-Za-z0-9])\s*\}|([A-Za-z0-9]))"
+_MATH_FONT = re.compile(r"\\(" + "|".join(_MATH_FONTS) + r")(?![A-Za-z])"
+                        + _MATH_LETTER)
+_MATH_ACCENT = re.compile(r"\\(" + "|".join(_MATH_ACCENTS)
+                          + r")(?![A-Za-z])" + _MATH_LETTER)
+# Commands whose argument is text, or math in another style: its content
+# (which may have escaped braces, and groups of its own, as in \{0,1\}).
+_MATH_GROUP = r"\{((?:\\.|[^{}\\]|\{(?:\\.|[^{}\\])*\})*)\}"
+_MATH_WORDS = re.compile(
+    r"\\(?:text|textrm|textit|textbf|texttt|textsf|textsc|textup|textmd"
+    r"|textnormal|emph|mathrm|mathit|mathbf|mathsf|mathtt|mathnormal"
+    r"|boldsymbol|bm|mbox|hbox|operatorname\*?|ensuremath)\s*" + _MATH_GROUP)
+_BINOMIAL = re.compile(r"\\[dt]?binom\s*\{([^{}\\]*)\}\s*\{([^{}\\]*)\}")
+# What math prints nothing for: sizes of delimiters, styles, font switches
+# (as in {\bf x}), spacing, and line breaks.
+_MATH_SIZES = re.compile(
+    r"\\(?:left|right|middle|[Bb]igg?[lrm]?)(?![A-Za-z])\s*\.?"
+    r"|\\(?:displaystyle|textstyle|scriptstyle|scriptscriptstyle|limits"
+    r"|nolimits|xspace|allowbreak|nobreak|relax|protect|tiny|scriptsize"
+    r"|footnotesize|small|normalsize|large|Large|bf|it|rm|sf|tt|sc|cal"
+    r"|mit|em|boldmath|unboldmath)(?![A-Za-z])"
+    r"|\\(?:hskip|kern|mkern|mskip)\s*-?[\d.]+\s*[a-z]{2}"
+    r"(?:\s*plus\s*-?[\d.]+\s*[a-z]{2})?(?:\s*minus\s*-?[\d.]+\s*[a-z]{2})?")
+_BODY_SCRIPT = re.compile(r"(?<!\\)([_^])\s*(?:\{([^{}]*)\}|([^\s{}\\]))")
+_FRACTION = re.compile(r"\\[dt]?frac\s*\{([^{}\\]*)\}\s*\{([^{}\\]*)\}")
+_ROOT = re.compile(r"\\sqrt\s*(?:\{([^{}\\]*)\}|([A-Za-z0-9]))")
+_COMPOUND = re.compile(r"[\s+\-−·×/,=<>≤≥]")  # operands that need ( )
+_SUB, _SUP = "\x03", "\x04"  # _ and ^ that texlens wrote, as in n_shell
+
+
+def _expand_math(text: str, ctx: _Context, depth: int = 0) -> str:
+    """Math with the paper's macros replaced by their definitions."""
+    if depth > 20 or "\\" not in text:
+        return text
+    out, i = [], 0
+    while (m := MACRO_NAME.search(text, i)) is not None:
+        d = ctx.macros.get(m.group(1) or "")
+        if d is None or d.delimited:
+            out.append(text[i:m.end()])
+            i = m.end()
+            continue
+        options, args, k = _arguments(text, m.end(), d.args, d.optional,
+                                      tokens=True)
+        if not d.args and text.startswith("{}", k):
+            k += 2
+        params = (options + [d.default] * d.optional)[:d.optional] + args
+
+        def parameter(p):
+            n = int(p.group(2))
+            value = params[n - 1] if n <= len(params) else ""
+            return f"{p[1]} {value}" if p[1] else value
+        body = _expand_math(re.sub(r"(\\[A-Za-z@]+)?#(\d)", parameter,
+                                   d.body), ctx, depth + 1)
+        before = text[i:m.start()]
+        # Keep control words apart, as \cdot\rw is not \cdotr_w.
+        if (re.search(r"\\[A-Za-z@]+$", "".join(out[-1:]) + before)
+                and body[:1].isalpha()):
+            body = " " + body
+        if re.search(r"\\[A-Za-z@]+$", body) and text[k:k + 1].isalpha():
+            body += " "
+        out.append(before + body)
+        i = k
+    out.append(text[i:])
+    return "".join(out)
+
+
+def _body_script(m) -> str:
+    """A subscript or superscript as text: in Unicode if it can be (x²),
+    else as _ or ^ and the script (n_shell, 2^k, x_(n-1), e^(-rt))."""
+    sign, content = m.group(1), (m.group(2) if m.group(2) is not None
+                                 else m.group(3))
+    plain = content.replace(" ", "")
+    table = SUPERSCRIPTS if sign == "^" else SUBSCRIPTS
+    if plain and all(ch in table for ch in plain):
+        return "".join(table[ch] for ch in plain)
+    if sign == "^" and plain in ("*", "∗", "⋆", "′", "′′"):
+        return plain
+    if sign == "^" and plain == "⊤":
+        return "ᵀ"
+    if not plain or re.search(r"[{}\\$]", plain):
+        return m.group(0)  # not written as text yet
+    mark = _SUB if sign == "_" else _SUP
+    word = sign == "_" and re.fullmatch(r"[A-Za-z0-9]+", plain)
+    if len(plain) == 1 or word:
+        return mark + plain  # as n_shell, r_w, or 2^k
+    return f"{mark}({plain})"  # as x_(n-1) or e^(-rt)
+
+
+def _operand(text: str) -> str:
+    """A numerator, denominator, or root, in parentheses if it needs
+    them."""
+    text = text.strip()
+    return f"({text})" if _COMPOUND.search(text) else text
+
+
+_OPENING = {"lVert", "lvert", "lceil", "lfloor", "langle", "llbracket"}
+
+
+def _math_symbol(m) -> str:
+    """A math command as its symbol, if texlens knows it. A space after a
+    command name only ends the name, as TeX reads it: it stays only if the
+    author put one before the command too (x ≤ y, but a·b and ‖u‖), and
+    words such as ln stay apart from letters (4 ln t)."""
+    symbol = BODY_MATH_SYMBOLS.get(m.group(1))
+    if symbol is None:
+        return m.group(0)
+    before = m.string[m.start() - 1:m.start()]
+    after = m.string[m.end():m.end() + 1]
+    if len(symbol) > 1 and symbol.isalpha():  # an operator such as log
+        return ((" " if before.isalnum() else "") + symbol
+                + (" " if m.group(2) or after.isalnum() else ""))
+    if m.group(1) in _OPENING or not before.isspace():
+        return symbol
+    return symbol + m.group(2)
+
+
+def _apart(m, value: str) -> str:
+    """What replaces a command in math, kept apart from a control word
+    right before it: \\cdot\\mathrm{x} gives \\cdot x, not \\cdotx."""
+    if value[:1].isascii() and value[:1].isalpha() and re.search(
+            r"\\[A-Za-z@]+$", m.string[:m.start()]):
+        return " " + value
+    return value
+
+
+def _body_math(content: str, source: str, ctx: _Context) -> str:
+    """Math in the body as text, if texlens can write it; else its LaTeX,
+    with the paper's macros expanded, and a warning."""
+    expanded = _expand_math(content, ctx)
+    text = re.sub(r"\^\s*(?:\\circ|\{\s*\\circ\s*\})", "°", expanded)
+    text = re.sub(r"(?<!\\)\$", "", text)  # math in a \mbox in math
+    text = _MATH_SIZES.sub("", text)
+    # TeX ignores spaces in math: none before a closing delimiter (⟨u⟩).
+    text = re.sub(r"\s+(\\(?:rVert|rvert|rceil|rfloor|rangle|rrbracket)"
+                  r"(?![A-Za-z]))", r"\1", text)
+    for _ in range(20):  # from the innermost groups out
+        new = re.sub(r"\\([A-Za-z]+)(\s*)", _math_symbol, text)
+        new = _MATH_WORDS.sub(lambda m: _apart(m, m.group(1)), new)
+        new = _MATH_FONT.sub(lambda m: _MATH_FONTS[m.group(1)].get(
+            m.group(2) or m.group(3), m.group(2) or m.group(3)), new)
+        new = _MATH_ACCENT.sub(lambda m: _apart(m, (m.group(2) or m.group(3))
+                                                + _MATH_ACCENTS[m.group(1)]),
+                               new)
+        new = _BODY_SCRIPT.sub(_body_script, new)
+        new = _FRACTION.sub(lambda m: f"{_operand(m.group(1))}/"
+                            f"{_operand(m.group(2))}", new)
+        new = _ROOT.sub(lambda m: "√" + _operand(m.group(1) or m.group(2)),
+                        new)
+        new = _BINOMIAL.sub(lambda m: f"({m.group(1).strip()} choose "
+                            f"{m.group(2).strip()})", new)
+        if new == text:
+            break
+        text = new
+    unknown = re.search(r"(?<!\\)[_^]", text)
+    text = re.sub(r"(?<!\\)[{}]", "", text)  # braces that only group
+    text = re.sub(r"\\([A-Za-z]+|.)", lambda m: BODY_MATH_SYMBOLS.get(
+        m.group(1), m.group(0)), text)
+    if unknown or "\\" in text:
+        kept = (f"${expanded}$" if source.startswith("\\ensuremath")
+                else source.replace(content, expanded, 1))
+        ctx.warn("math", "math that texlens cannot write as text is kept as "
+                 f"LaTeX, as in {kept}")
+        return kept
+    return text.replace("~", " ").replace(_SUB, "_").replace(_SUP, "^")
 
 
 def _conditional(text, m, out, ctx, depth) -> int:
@@ -1022,6 +1231,14 @@ def _newrefsection(text, m, out, ctx, depth) -> int:
     return _arguments(text, m.end(), 0, optional=-1)[2]
 
 
+def _texorpdfstring(text, m, out, ctx, depth) -> int:
+    """hyperref's \\texorpdfstring{TeX}{PDF}: the document prints TeX."""
+    _, args, i = _arguments(text, m.end(), 2)
+    if args:
+        out.append(convert(args[0], ctx, depth + 1))
+    return i
+
+
 # Macros of the body that texlens handles before the paper's own
 # definitions of the same names, and those that it handles after them.
 _STRUCTURE = {
@@ -1042,7 +1259,7 @@ _STRUCTURE = {
                      "newlength"), _definition),
 }
 _BODY = {
-    "today": _today,
+    "today": _today, "texorpdfstring": _texorpdfstring,
     **dict.fromkeys(("ref", "eqref", "pageref", "vref", "Vref", "vpageref",
                      "subref", "nameref", "Nameref", "autoref", "Autoref",
                      "cref", "Cref", "cpageref", "Cpageref", "labelcref",
@@ -1351,6 +1568,8 @@ def document(doc: Document, cfg: Config, aux=None) -> DocumentText:
                             f"number citations: texlens leaves them out")
     for keys, message in (
             (refs.missing_labels, f"labels not in {shown}, printed as ??"),
+            (refs.unnumbered, "labels that LaTeX could not number (as a "
+             "\\label in a float without a \\caption), printed as ??"),
             (refs.missing_citations, f"citations not in "
              f"{bbl if refs.biblatex else shown}, left out (check the text "
              f"around them)")):

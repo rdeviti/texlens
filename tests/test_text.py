@@ -94,7 +94,7 @@ class AuxTest(ProjectCase):
         aux = read_aux(main.with_suffix(".aux"))
         self.assertEqual(aux.labels["sec:shells"],
                          Label("1.1", "2", "Snail shells", "section",
-                               "section"))
+                               "section", "1.1"))
         self.assertEqual(aux.labels["app:proofs"].kind, "appendix")
         self.assertEqual(aux.citations["leaf"], Citation("Leaf(2021)"))
         # \@input{intro.aux} is read in place: its chapter comes first.
@@ -117,6 +117,18 @@ class AuxTest(ProjectCase):
                                   "{Lia Leaf and Lou Lichen}"))
         self.assertTrue(aux.biblatex)
         self.assertIsNone(aux.bbl)  # biber has not run
+
+    def test_label_without_a_caption(self):
+        # The caption package's \caption@xref: \ref prints ??, and \cref
+        # the number of what was numbered before, here a subsection.
+        main = self.project({"main.aux": (
+            "\\newlabel{fig:x}{{\\caption@xref {fig:x}{ on input line 7}}"
+            "{12}{Moss}{figure.caption.9}{}}\n"
+            "\\newlabel{fig:x@cref}{{[subsection][1][2,4]2.4.1}"
+            "{[1][12][]12}}\n")})
+        self.assertEqual(read_aux(main.with_suffix(".aux")).labels["fig:x"],
+                         Label("??", "12", "Moss", "figure", "subsection",
+                               "2.4.1"))
 
     def test_biblatex_bbl(self):
         main = self.project({
@@ -216,6 +228,37 @@ class ReferencesTest(unittest.TestCase):
         self.assertEqual(refs.cite("citeauthor", ["leaf"], [], star=True),
                          "Lia Leaf and Lou Lichen")
         self.assertEqual(refs.missing_citations, ["nope"])
+
+    def test_citation_styles(self):
+        # natbib's sort, compress, semicolon, and round options, and the
+        # cite package, which sorts and compresses: [2, 3, 4, 5] -> [2-5].
+        aux = Aux(Path("main.aux"), citations={
+            k: Citation(n) for k, n in zip("abcdef", "523491")})
+        cases = [("", ["[5, 2, 3, 4]", "[1, 2]"]),
+                 ("[numbers,sort,semicolon]", ["[2; 3; 4; 5]", "[1; 2]"]),
+                 ("[sort&compress]", ["[2--5]", "[1, 2]"]),
+                 ("[round,compress]", ["(5, 2--4)", "(1, 2)"])]
+        for options, expected in cases:
+            with self.subTest(options=options):
+                refs = self.refs(aux, f"\\usepackage{options}{{natbib}}"
+                                 if options else "")
+                self.assertEqual([refs.cite("cite", list("abcd"), []),
+                                  refs.cite("cite", ["f", "b"], [])],
+                                 expected)
+        refs = self.refs(aux, "\\usepackage{cite}\n")
+        self.assertEqual(refs.cite("cite", list("dcba"), ["p.~3"]),
+                         "[2--5, p.~3]")
+
+    def test_labels_that_latex_could_not_number(self):
+        aux = labels(s="section 2")
+        aux.labels["f"] = Label("??", "3", "", "figure", "subsection",
+                                "2.4.1")
+        refs = self.refs(aux, "\\usepackage{cleveref}")
+        # \cref{{s}}: LaTeX drops the extra braces around a key.
+        self.assertEqual([refs.ref("f"), refs.cref(["f"]), refs.ref("{s}"),
+                          refs.cref([" {s} "])],
+                         ["??", "section~2.4.1", "2", "section~2"])
+        self.assertEqual((refs.unnumbered, refs.missing_labels), (["f"], []))
 
     def test_without_aux(self):
         refs = self.refs()
@@ -321,15 +364,13 @@ class TextTest(TextCase):
             "1 Shells\n\n"
             "Snails carry shells [1], as in section 1 and Figure 1.\n\n"
             "1.1 Spirals\n\n"
-            "\\[v_i = \\frac{d_i}{t_i}\\] (1)\n\n"
+            "v_i = d_i/t_i (1)\n\n"
             "Figure 1: A shell.\n\n"
             "Snails eat:\n"
             "- moss (Footnote: Mostly green moss.),\n"
             "- leaves.\n"
             "See (1)."))
-        self.assertEqual(result.warnings, [
-            "math that texlens cannot write as text is kept as LaTeX, as in "
-            "\\[v_i = \\frac{d_i}{t_i}\\]"])
+        self.assertEqual(result.warnings, [])
 
     def test_lists(self):
         text = self.single(
@@ -349,6 +390,42 @@ class TextTest(TextCase):
             aux="\\newlabel{a}{{4}{1}}\n")
         self.assertEqual(text, "Then\nE = mc² (4)\nx = y\nz = 2 (T)\nand\n"
                                "a²\nor\nb₁\nO(n)")
+
+    def test_math_with_the_papers_macros(self):
+        # The paper's macros are expanded in math, which is written as text
+        # where texlens can (scripts without Unicode as _ and ^), and kept
+        # as LaTeX, with the macros expanded, where it cannot.
+        preamble = ("\\newcommand{\\nshell}{n_{\\mathrm{shell}}}\n"
+                    "\\newcommand{\\rw}{r_{w}}\n"
+                    "\\newcommand{\\G}{\\ensuremath{\\mathcal{G}}}\n"
+                    "\\newcommand{\\avg}[1]{\\langle #1 \\rangle}\n"
+                    "\\newcommand{\\Lmax}{\\ensuremath{L_{\\max}}\\xspace}\n")
+        result = self.text(
+            "$\\nshell{=}16$, $t\\cdot\\rw\\cdot h$, $\\nshell\\cdot\\Lmax$, "
+            "\\G{} and $\\avg{u}$; $\\texttt{rain}{=}12$, "
+            "$\\mathbb{N}^k$, $\\frac{d_i}{t_i}$, $\\frac{a+b}{2}$, "
+            "$\\sqrt{A}$, $\\sqrt{4\\ln t}$, $x_{n-1}$, $e^{-rt}$, $h^*$, "
+            "$\\lVert u\\rVert^2$, $\\binom{n}{2}$, "
+            "$\\lceil \\log_2(m+1)\\rceil$, $x \\leq y$, $\\alpha x$.\n"
+            "\\[\\begin{array}{c} \\G \\\\ x\\end{array}\\]",
+            preamble=preamble)
+        self.assertEqual(result.chapters[0].text, (
+            "n_shell=16, t·r_w·h, n_shell·L_max, 𝒢 and ⟨u⟩; rain=12, ℕ^k, "
+            "d_i/t_i, (a+b)/2, √A, √(4 ln t), x_(n-1), e^(-rt), h*, ‖u‖², "
+            "(n choose 2), ⌈log₂(m+1)⌉, x ≤ y, αx.\n"
+            "\\[\\begin{array}{c} \\ensuremath{\\mathcal{G}} \\\\ x"
+            "\\end{array}\\]"))
+        self.assertIn("kept as LaTeX, as in \\[\\begin{array}{c} "
+                      "\\ensuremath{\\mathcal{G}}", result.warnings[1])
+
+    def test_commands_that_print_nothing_or_one_argument(self):
+        text = self.single(
+            "\\rule{\\linewidth}{0.4pt}Moss\\afterpage{\\clearpage} "
+            "\\begingroup grows\\endgroup\\cftsetrmarg{2em}.\n\n"
+            "\\section{Snails at \\texorpdfstring{$n$}{n} metres}\n"
+            "See \\S\\!~2.")
+        self.assertEqual(text, "Moss grows.\n\n1 Snails at n metres\n\n"
+                               "See §2.")
 
     def test_floats_keep_only_their_captions(self):
         text = self.single(

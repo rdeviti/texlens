@@ -19,6 +19,8 @@ _BBL = re.compile(r"\\refsection\s*\{([^{}]*)\}"
                   r"|\\datalist\s*\[entry\]\s*\{([^{}]*)\}"
                   r"|\\entry\s*\{([^{}]*)\}")
 _FIELD = re.compile(r"\\field\s*\{([^{}]*)\}\s*\{((?:[^{}]|\{[^{}]*\})*)\}")
+# cleveref's label: [type][value][parent values]number
+_CREF = re.compile(r"\s*\[([^\]]*)\]\s*\[[^\]]*\]\s*\[[^\]]*\](.*)", re.S)
 _FAMILY = re.compile(r"\bfamily=\{((?:[^{}]|\{[^{}]*\})*)\}")
 
 
@@ -36,6 +38,7 @@ class Label:
     title: str = ""   # with hyperref: the title, for \nameref
     anchor: str = ""  # with hyperref: the type of the anchor, e.g. "section"
     kind: str = ""    # with cleveref: the type of the label, e.g. "section"
+    cref: str = ""    # with cleveref: the number that \cref prints
 
 
 @dataclass
@@ -112,9 +115,9 @@ def read_aux(path) -> Aux:
     next to it, if biber wrote one."""
     aux, kinds = Aux(Path(path)), {}
     _read(aux.path, aux, kinds, set())
-    for key, kind in kinds.items():
+    for key, (kind, number) in kinds.items():
         if key in aux.labels:
-            aux.labels[key].kind = kind
+            aux.labels[key].kind, aux.labels[key].cref = kind, number
     bbl = aux.path.with_suffix(".bbl")
     if aux.biblatex and bbl.is_file():
         aux.bbl = read_bbl(bbl)
@@ -188,15 +191,16 @@ def _read(path: Path, aux: Aux, kinds: dict[str, str], seen: set):
         elif name == "newlabel" and len(args) >= 2:
             key, fields = args[0], _groups(args[1])
             if key.endswith("@cref"):  # cleveref: {[type][...][...]number}
-                kind = re.match(r"\s*\[([^\]]*)\]", fields[0] if fields
-                                else "")
+                kind = _CREF.match(fields[0] if fields else "")
                 if kind:
-                    kinds[key[:-5]] = kind.group(1)
+                    kinds[key[:-5]] = (kind.group(1), kind.group(2).strip())
             elif fields:  # {number}{page}, and with hyperref {title}{anchor}
                 fields += [""] * 4
                 anchor = fields[3].split(".")[0].rstrip("*")
-                aux.labels[key] = Label(fields[0], fields[1], fields[2],
-                                        anchor)
+                # The caption package writes \caption@xref for a \label
+                # with nothing to refer to, and LaTeX prints ??.
+                number = "??" if "\\caption@xref" in fields[0] else fields[0]
+                aux.labels[key] = Label(number, fields[1], fields[2], anchor)
         elif name == "bibcite" and len(args) >= 2:
             fields = _groups(args[1])
             if len(fields) >= 3 and args[1].lstrip().startswith("{"):
@@ -325,20 +329,48 @@ class References:
         for call in find_calls(preamble, {"crefname": 3, "Crefname": 3}):
             self.names[call.name][call.args[0].strip()] = tuple(call.args[1:])
         self.theorems = {t.env: t.name for t in newtheorems(preamble)}
-        # Keys that the .aux file lacks, in order.
+        # How numbered citations look: natbib's options, or the cite
+        # package, which sorts and compresses them, as in [2, 5-7].
+        natbib = package("natbib").search(preamble)
+        options = {o.strip() for o in
+                   ((natbib and natbib.group("options")) or "").split(",")}
+        cite = bool(package("cite").search(preamble))
+        self.sort = cite or bool(options & {"sort", "sort&compress"})
+        self.compress = cite or bool(options & {"compress", "sort&compress"})
+        self.separator = "; " if options & {"semicolon", "colon"} else ", "
+        self.brackets = ("(", ")") if "round" in options else ("[", "]")
+        # Keys that the .aux file lacks, and labels that LaTeX could not
+        # number (they print ??), in order.
         self.missing_labels: list[str] = []
         self.missing_citations: list[str] = []
+        self.unnumbered: list[str] = []
+
+    @staticmethod
+    def _key(key: str) -> str:
+        key = key.strip()
+        if key[:1] == "{" and key[-1:] == "}":  # as in \cref{{sec:x}}
+            key = key[1:-1].strip()
+        return key
 
     def label(self, key: str) -> Label | None:
-        key = key.strip()
+        key = self._key(key)
         found = self.aux.labels.get(key) if self.aux else None
         if found is None and self.aux and key not in self.missing_labels:
             self.missing_labels.append(key)
         return found
 
+    def _number(self, key: str, found: Label, cref: bool = False) -> str:
+        """The number of a label, as \\ref (or with `cref`, as \\cref)
+        prints it."""
+        number = (found.cref or found.number) if cref else found.number
+        key = self._key(key)
+        if number == "??" and key not in self.unnumbered:
+            self.unnumbered.append(key)
+        return number
+
     def ref(self, key: str) -> str:
         found = self.label(key)
-        return found.number if found else "??"
+        return self._number(key, found) if found else "??"
 
     def pageref(self, key: str) -> str:
         found = self.label(key)
@@ -352,10 +384,11 @@ class References:
         found = self.label(key)
         if found is None:
             return "??"
-        name = self._autoref_name(found.anchor)
+        name, number = self._autoref_name(found.anchor), self._number(key,
+                                                                      found)
         if capital:
             name = _upper_first(name)
-        return f"{name}~{found.number}" if name else found.number
+        return f"{name}~{number}" if name else number
 
     def _autoref_name(self, kind: str) -> str:
         """As hyperref: \\<type>autorefname, else \\<type>name, else no
@@ -407,7 +440,8 @@ class References:
                 number = "??"
             else:
                 kind = "page" if pages else self._kind(found)
-                number = found.page if pages else found.number
+                number = (found.page if pages
+                          else self._number(key, found, cref=True))
                 if kind == "equation":
                     number = f"({number})"
                 if names and kind:
@@ -427,7 +461,9 @@ class References:
                                             else self._kind(a), capital)
         if b is None or not found_names:
             return "??"
-        start, end = (a.page, b.page) if pages else (a.number, b.number)
+        start, end = (a.page, b.page) if pages else (
+            self._number(first, a, cref=True), self._number(last, b,
+                                                            cref=True))
         if not pages and self._kind(a) == "equation":
             start, end = f"({start})", f"({end})"
         return f"{found_names[1]}~{start} to~{end}"
@@ -455,7 +491,7 @@ class References:
     def citation(self, key: str, refsection: str = "0") -> Citation | None:
         """The label of a cited entry: from \\bibcite in the .aux file, or,
         with biblatex, from the .bbl file. None if there is none."""
-        key = key.strip()
+        key = self._key(key)
         if self.aux is None:
             return None
         if not self.biblatex:
@@ -499,11 +535,20 @@ class References:
         if not found:
             return ""
         labels = [c.label for c in found]
+        numbered = not self.biblatex and all(x.strip().isdigit()
+                                             for x in labels)
+        if command not in _TEXTUAL and numbered and self.sort:
+            labels.sort(key=int)
+        if command not in _TEXTUAL and numbered and self.compress:
+            labels = _compress(labels)
         if before:
             labels[0] = f"{before}~{labels[0]}"
         if after:
             labels[-1] = f"{labels[-1]}, {after}"
         capital = _upper_first if command[0].isupper() else str
+        separator = ("; " if self.alphabetic else ", ") if self.biblatex \
+            else self.separator
+        opening, closing = ("[", "]") if self.biblatex else self.brackets
         if command in _AUTHORS:
             return capital(", ".join(filter(None, (self._authors(c, star)
                                                    for c in found))))
@@ -515,16 +560,32 @@ class References:
             for c, label in zip(found, labels):
                 authors = capital(self._authors(c, star))
                 if not command.lower().endswith("alt"):
-                    label = f"[{label}]"
+                    label = f"{opening}{label}{closing}"
                 parts.append(f"{authors}~{label}" if authors else label)
-            return ", ".join(parts)
-        text = ("; " if self.biblatex and self.alphabetic else ", ").join(
-            labels)
-        return text if command in _BARE else f"[{text}]"
+            return separator.join(parts)
+        text = separator.join(labels)
+        return text if command in _BARE else f"{opening}{text}{closing}"
 
     @staticmethod
     def _authors(found: Citation, full: bool) -> str:
         return (full and found.all_authors) or found.authors
+
+
+def _compress(labels: list[str]) -> list[str]:
+    """Runs of three or more consecutive numbers as ranges, as natbib and
+    the cite package print them: 1, 2, 3, 5 -> 1–3, 5."""
+    out, run = [], []
+    for n in [int(x) for x in labels] + [None]:
+        if run and n is not None and n in (run[-1], run[-1] + 1):
+            if n != run[-1]:
+                run.append(n)
+            continue
+        if len(run) >= 3:
+            out.append(f"{run[0]}--{run[-1]}")
+        else:
+            out += [str(x) for x in run]
+        run = [n]
+    return out
 
 
 def _name_list(names: list[str]) -> str:
