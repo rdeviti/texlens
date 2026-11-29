@@ -336,7 +336,7 @@ file, named after the main file:
 
 ```console
 $ texlens text --note fixme --change rev
-warning: main.aux not found: compile the paper (or point --aux to its .aux file) to get the numbers of references and citations; texlens prints ?? and [?] instead
+warning: main.aux not found: compile the paper (or point --aux to its .aux file) to get the numbers of references and citations; until then, references print ?? and citations are left out
 main_text/main.txt: 49 words
 ```
 
@@ -382,7 +382,14 @@ In the text files:
   and `\Cref`, add the name of what they refer to, as hyperref and cleveref
   name it: `section 2`, or `Section 2` with cleveref's `capitalise` option,
   or as your preamble sets with `\crefname` or
-  `\renewcommand{\sectionautorefname}{...}`.
+  `\renewcommand{\sectionautorefname}{...}`. With biblatex, a citation
+  prints the number of its entry in the bibliography that biber writes (the
+  `.bbl` file), in each `refsection`, or with an alphabetic style its label,
+  as in `[ML20]`.
+- **Citations without a number** are left out, with a warning: in a paper
+  that is not compiled yet, for a key that the `.aux` file lacks, and with
+  biblatex styles that do not number citations, such as `authoryear`. A
+  reference without a number prints `??`, as in LaTeX.
 - **Left out**, as in the abstract: hidden text, notes, labels, and
   formatting; also the bibliography, the table of contents, the content of
   tables and pictures (`tabular`, `tikzpicture`), and code.
@@ -394,16 +401,16 @@ pass it with `--aux build/main.aux`. The numbers of headings come from the
 table of contents in the `.aux` file too, so that a chapter in a book's
 front matter has no number, as in the PDF. Without a `.aux` file, texlens
 numbers headings and captions itself, as the standard classes do, while
-references print `??` and citations `[?]`, as LaTeX does before its first
-run. texlens warns:
+references print `??`, as LaTeX does before its first run, and citations
+are left out. texlens warns:
 
 - when there is no `.aux` file;
 - when the `.aux` file is older than a file of the paper, so that the
   numbers may be out of date: compile the paper again;
-- about labels and citations that the `.aux` file lacks, which print `??`
-  and `[?]`;
-- when the paper uses biblatex, which keeps the labels of citations
-  elsewhere: its citations print `[?]`.
+- about labels that the `.aux` file lacks, which print `??`, and citations
+  without a number, which are left out: check the text around them;
+- with biblatex, when biber has not written the `.bbl` file, or when the
+  style does not number citations.
 
 The files go to the folder `MAIN_text` in the current directory
 (`main_text` for `main.tex`), or to the folder given with `--output-dir DIR`.
@@ -635,8 +642,9 @@ For everything else, TeXcount's own rules apply.
   changes the count), these numbers can differ from those in the PDF. File
   names and line numbers are always exact. `texlens text` takes the numbers
   from the `.aux` file instead, if there is one.
-- **Plain text.** `texlens text` prints citations as numbers, as `[1]`, also
-  with author-year styles, and lists references one by one, as
+- **Plain text.** `texlens text` prints natbib's citations as numbers, as
+  `[1]`, also with author-year styles, and leaves out those of biblatex's
+  author-year styles. It lists references and citations one by one, as
   `sections 1, 2 and 3` where cleveref prints `sections 1 to 3`. It numbers
   only the formulas that have a label, and only with a `.aux` file. A
   heading that one of your macros prints, as with
@@ -675,11 +683,13 @@ The tests cover:
   formatting and its warning; accents, special characters, and math; lines
   joined by comments and paragraphs; broken LaTeX; and a realistic abstract;
 - **the plain text of the paper:** reading `.aux` files (hyperref and
-  cleveref fields, natbib citations, the `.aux` files of included chapters,
-  and biblatex); references and citations as LaTeX, hyperref, cleveref, and
-  natbib print them; headings, lists, display math, floats and their
-  captions, theorems, footnotes, and the title page; chapters, appendices,
-  parts, and front matter, numbered from the table of contents; missing and
+  cleveref fields, natbib citations, and the `.aux` files of included
+  chapters) and biblatex's `.bbl` files; references and citations as LaTeX,
+  hyperref, cleveref, natbib, and biblatex print them, also in refsections,
+  and citations without a number left out; headings, lists, display math,
+  floats and their captions, theorems, footnotes, and the title page;
+  chapters, appendices, parts, and front matter, numbered from the table of
+  contents; missing and
   out-of-date `.aux` files; file names, and never overwriting the paper's
   files; and, with LaTeX, a paper compiled with latexmk, whose numbers must
   match the PDF;

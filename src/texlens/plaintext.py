@@ -227,6 +227,12 @@ class _Context:
     title: str | None = None  # for \maketitle
     authors: list[str] = field(default_factory=list)
     cited: bool = False
+    refsection: int = 0   # biblatex's current refsection
+    refsections: int = 0  # how many refsections began so far
+
+    def new_refsection(self):
+        self.refsections += 1
+        self.refsection = self.refsections
 
     def warn(self, key: str, message: str):
         self.warnings.setdefault(key, message)
@@ -673,6 +679,9 @@ def _begin(text, m, out, ctx, depth) -> int:
         options, _, i = _arguments(text, i, 0, optional=1)
         out.append(_PARAGRAPH + _theorem(env, options, text, i, ctx, depth))
         return i
+    if env == "refsection":  # biblatex: citations numbered on their own
+        ctx.new_refsection()
+        return _arguments(text, i, 0, optional=-1)[2]
     if env in HEADED:
         out.append(_PARAGRAPH + _name(ctx, *HEADED[env]) + _PARAGRAPH)
     elif env in BLOCKS:
@@ -688,6 +697,8 @@ def _end(text, m, out, ctx, depth) -> int:
     if env in LISTS and ctx.lists:
         ctx.lists.pop()
         out.append(_LINE)
+    elif env == "refsection":  # back to the first refsection, as biblatex
+        ctx.refsection = 0
     elif (env in BLOCKS or env in HEADED or env in ctx.theorems
           or env == "proof"):
         out.append(_PARAGRAPH)
@@ -875,6 +886,8 @@ def _heading(text, m, out, ctx, depth) -> int:
     _, args, i = _arguments(text, m.end(), 1, optional=1)
     if not args:
         return i
+    if ctx.refs.starts_refsection(m.group(1)):
+        ctx.new_refsection()
     title = _text(args[0], ctx, depth)
     if m.group(1) == "part" and not m.group(2):
         n = ctx.counters["part"] = ctx.counters.get("part", 0) + 1
@@ -993,14 +1006,20 @@ def _reference(text, m, out, ctx, depth) -> int:
 
 
 def _citation(text, m, out, ctx, depth) -> int:
-    """What a citation prints, with the labels from the .aux file."""
+    """What a citation prints, with the labels from the .aux file: nothing
+    if none of its entries has one."""
     options, args, i = _arguments(text, m.end(), 1, optional=2)
     if args:
         ctx.cited = True
         latex = ctx.refs.cite(m.group(1), args[0].split(","), options,
-                              bool(m.group(2)))
+                              bool(m.group(2)), str(ctx.refsection))
         out.append(convert(latex, ctx, depth + 1))
     return i
+
+
+def _newrefsection(text, m, out, ctx, depth) -> int:
+    ctx.new_refsection()
+    return _arguments(text, m.end(), 0, optional=-1)[2]
 
 
 # Macros of the body that texlens handles before the paper's own
@@ -1009,7 +1028,7 @@ _STRUCTURE = {
     "begin": _begin, "end": _end, "item": _item, "caption": _caption,
     "captionof": _captionof, "footnote": _footnote, "footnotetext": _footnote,
     "thanks": _footnote, "maketitle": _maketitle, "title": _title,
-    "author": _title, "keywords": _keywords,
+    "author": _title, "keywords": _keywords, "newrefsection": _newrefsection,
     **dict.fromkeys(("chapter", "section", "subsection", "subsubsection",
                      "paragraph", "subparagraph", "part"), _heading),
     **dict.fromkeys(("newcommand", "renewcommand", "providecommand",
@@ -1229,10 +1248,12 @@ def _convert_part(code: CodeText, start: int, end: int, heads, ctx) -> str:
 def _heading_line(h, ctx) -> str:
     """A heading, as "2.1 Setup"; it also starts the numbering of what
     LaTeX numbers within it, such as figures within chapters."""
+    name = _LEVEL_NAMES[h.level]
+    if ctx.refs.starts_refsection(name):  # as biblatex's refsection=chapter
+        ctx.new_refsection()
     title = _text(h.title, ctx, 0)
     if not h.number:
         return title
-    name = _LEVEL_NAMES[h.level]
     ctx.numbers[name] = h.number
     for t in ctx.theorems.values():
         if LEVELS.get(t.within, -1) >= h.level:
@@ -1270,8 +1291,8 @@ def document(doc: Document, cfg: Config, aux=None) -> DocumentText:
     else:
         warnings.append(f"{shown} not found: compile the paper (or point "
                         f"--aux to its .aux file) to get the numbers of "
-                        f"references and citations; texlens prints ?? and "
-                        f"[?] instead")
+                        f"references and citations; until then, references "
+                        f"print ?? and citations are left out")
     sources = preamble.masked + "\n" + code.masked
     ctx = _context(doc, cfg, sources, body=True)
     ctx.refs = References(found, preamble.masked, ctx.macros)
@@ -1319,17 +1340,24 @@ def document(doc: Document, cfg: Config, aux=None) -> DocumentText:
         out.append(Chapter(unique + ".txt", title, text))
     warnings += list(ctx.warnings.values())
     refs = ctx.refs
-    if refs.biblatex and ctx.cited:
-        warnings.append("the paper uses biblatex, which keeps the labels of "
-                        "citations out of the .aux file: texlens prints "
-                        "citations as [?]")
-    for keys, what, printed in ((refs.missing_labels, "labels", "??"),
-                                (refs.missing_citations, "citations", "[?]")):
+    bbl = path.with_suffix(".bbl").name
+    if refs.biblatex and ctx.cited and found is not None:
+        if found.bbl is None:
+            warnings.append(f"{bbl} not found: run biber (as latexmk does) "
+                            f"to get the numbers of citations; texlens "
+                            f"leaves citations out")
+        elif not refs.labelled:
+            warnings.append(f"the biblatex style {refs.style} does not "
+                            f"number citations: texlens leaves them out")
+    for keys, message in (
+            (refs.missing_labels, f"labels not in {shown}, printed as ??"),
+            (refs.missing_citations, f"citations not in "
+             f"{bbl if refs.biblatex else shown}, left out (check the text "
+             f"around them)")):
         if keys:
             listed = ", ".join(keys[:10]) + (", ..." if len(keys) > 10
                                              else "")
-            warnings.append(f"{what} not in {shown}, printed as {printed}: "
-                            f"{listed}")
+            warnings.append(f"{message}: {listed}")
     return DocumentText(out, warnings)
 
 

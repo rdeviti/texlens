@@ -4,7 +4,8 @@ import subprocess
 import unittest
 from pathlib import Path
 
-from texlens.auxfile import Aux, Citation, Label, References, read_aux
+from texlens.auxfile import (Aux, BibEntry, Bibliography, Citation, Label,
+                             References, read_aux)
 from texlens.config import Config
 from texlens.latex import definitions
 from texlens.plaintext import document, write_text
@@ -37,6 +38,45 @@ INTRO_AUX = (
     r"\newlabel{fig:shell}{{1.1}{3}{A shell}{figure.1.1}{}}" "\n"
     r"\newlabel{eq:speed}{{1.2}{2}{Snail shells}{equation.1.1.2}{}}" "\n"
     r"\newlabel{eq:speed@cref}{{[equation][2][1]1.2}{[1][2][]2}}" "\n")
+
+
+# A .bbl file as biber writes it for biblatex: the entries of each
+# refsection, in the order of the bibliography.
+BBL = r"""\refsection{0}
+  \datalist[entry]{nty/global//global/global}
+    \entry{leaf}{book}{}
+      \name{author}{1}{}{%
+        {{hash=a5c4}{%
+           family={Leaf},
+           given={Lia}}}%
+      }
+      \field{labelnamesource}{author}
+      \field{year}{2021}
+    \endentry
+    \entry{moss}{book}{}
+      \name{author}{2}{}{%
+        {{hash=0422}{%
+           family={Moss},
+           given={Mira}}}%
+        {{hash=4749}{%
+           family={Lichen},
+           given={Lou}}}%
+      }
+      \field{labelalpha}{ML20}
+      \field{extraalpha}{2}
+      \field{labelnamesource}{author}
+      \field{year}{2020}
+    \endentry
+  \enddatalist
+\endrefsection
+\refsection{1}
+  \datalist[entry]{nty/global//global/global}
+    \entry{moss}{book}{}
+      \field{year}{2020}
+    \endentry
+  \enddatalist
+\endrefsection
+"""
 
 
 def labels(**numbers) -> Aux:
@@ -76,6 +116,25 @@ class AuxTest(ProjectCase):
                          Citation("2", "2021", "{Leaf and Lichen}",
                                   "{Lia Leaf and Lou Lichen}"))
         self.assertTrue(aux.biblatex)
+        self.assertIsNone(aux.bbl)  # biber has not run
+
+    def test_biblatex_bbl(self):
+        main = self.project({
+            "main.aux": "\\abx@aux@cite{0}{moss}\n"
+                        "\\abx@aux@number{10}{moss}{0}{nty/global//global/"
+                        "global}{3}\n\\abx@aux@defaultrefcontext{0}{leaf}"
+                        "{nty/global//global/global}\n",
+            "main.bbl": BBL})
+        aux = read_aux(main.with_suffix(".aux"))
+        self.assertEqual((aux.numbers, aux.contexts),
+                         ({("0", "moss"): "3"},
+                          {("0", "leaf"): "nty/global//global/global"}))
+        self.assertEqual(aux.bbl.lists, {
+            ("0", "nty/global//global/global"): ["leaf", "moss"],
+            ("1", "nty/global//global/global"): ["moss"]})
+        self.assertEqual(aux.bbl.entries["0", "moss"],
+                         BibEntry("ML20b", ["Moss", "Lichen"], "2020"))
+        self.assertEqual(aux.bbl.entries["1", "moss"], BibEntry(year="2020"))
 
 
 class ReferencesTest(unittest.TestCase):
@@ -147,7 +206,10 @@ class ReferencesTest(unittest.TestCase):
                  ("citealp", ["moss", "leaf"], [], "1, 2"),
                  ("citeauthor", ["leaf"], [], "Leaf and Lichen"),
                  ("citeyearpar", ["leaf"], [], "(2021)"),
-                 ("cite", ["nope"], [], "[?]")]
+                 # Entries without a number are left out, and a citation
+                 # without any too.
+                 ("cite", ["nope", "moss"], ["p.~3"], "[1, p.~3]"),
+                 ("cite", ["nope"], [], "")]
         for command, keys, notes, expected in cases:
             with self.subTest(command=command, keys=keys):
                 self.assertEqual(refs.cite(command, keys, notes), expected)
@@ -155,17 +217,42 @@ class ReferencesTest(unittest.TestCase):
                          "Lia Leaf and Lou Lichen")
         self.assertEqual(refs.missing_citations, ["nope"])
 
-    def test_without_aux_or_with_biblatex(self):
+    def test_without_aux(self):
         refs = self.refs()
         self.assertEqual((refs.ref("a"), refs.cref(["a"]), refs.autoref("a"),
                           refs.cite("cite", ["a", "b"], [])),
-                         ("??", "??", "??", "[?, ?]"))
-        self.assertEqual(refs.missing_labels, [])
-        refs = self.refs(Aux(Path("main.aux"),
-                             citations={"moss": Citation("1")}),
-                         "\\usepackage[style=numeric]{biblatex}\n")
-        self.assertEqual(refs.cite("cite", ["moss"], []), "[?]")
-        self.assertEqual(refs.missing_citations, [])
+                         ("??", "??", "??", ""))
+        self.assertEqual((refs.missing_labels, refs.missing_citations),
+                         ([], []))
+
+    def test_biblatex_numbers_from_the_bbl(self):
+        aux = Aux(Path("main.aux"), biblatex=True, bbl=Bibliography(
+            lists={("0", "nty/global//global/global"): ["many", "moss"],
+                   ("1", "nty/global//global/global"): ["moss"]},
+            entries={("0", "many"): BibEntry("Ant+19", ["Ant", "Bee", "Cat",
+                                                        "Dog"], "2019"),
+                     ("0", "moss"): BibEntry("ML20", ["Moss", "Lichen"],
+                                             "2020"),
+                     ("1", "moss"): BibEntry("ML20", ["Moss", "Lichen"],
+                                             "2020")}))
+        refs = self.refs(aux, "\\usepackage{biblatex}\n")
+        self.assertEqual([refs.cite("cite", ["moss", "many"], []),
+                          refs.cite("textcite", ["many"], []),
+                          refs.cite("cite", ["moss"], [], refsection="1"),
+                          refs.cite("cite", ["many"], [], refsection="1")],
+                         ["[2, 1]", "Ant et~al.~[1]", "[1]", ""])
+        aux.numbers["0", "moss"] = "7"  # with defernumbers
+        self.assertEqual(refs.cite("cite", ["moss"], []), "[7]")
+        del aux.numbers["0", "moss"]
+        refs = self.refs(aux, "\\usepackage[style=alphabetic]{biblatex}\n")
+        self.assertEqual(refs.cite("parencite", ["moss", "many"], []),
+                         "[ML20; Ant+19]")
+        for options in ("style=authoryear", "backend=biber"):
+            with self.subTest(options=options):
+                refs = self.refs(aux, f"\\usepackage[{options}]{{biblatex}}")
+                expected = "" if "authoryear" in options else "[2]"
+                self.assertEqual(refs.cite("cite", ["moss"], []), expected)
+                self.assertEqual(refs.missing_citations, [])
 
 
 class TextCase(ProjectCase):
@@ -385,12 +472,13 @@ class ChapterTest(TextCase):
         self.assertEqual([c.name for c in result.chapters],
                          ["1-unicode-und-snails.txt", "notes.txt",
                           "notes-2.txt", "2-two.txt"])
+        # The citation has no number, so it is left out.
         self.assertEqual(result.chapters[3].text,
-                         "2 Two\n\nFigure 2.1: B.\n\n2.1 S\n\n?? [?]")
+                         "2 Two\n\nFigure 2.1: B.\n\n2.1 S\n\n??")
         self.assertEqual(result.warnings, [
             "main.aux not found: compile the paper (or point --aux to its "
             ".aux file) to get the numbers of references and citations; "
-            "texlens prints ?? and [?] instead"])
+            "until then, references print ?? and citations are left out"])
 
     def test_stale_and_missing_aux(self):
         main = self.project({"main.tex": "\\begin{document}\n\\ref{a} "
@@ -398,21 +486,50 @@ class ChapterTest(TextCase):
                              "main.aux": "\\newlabel{c}{{1}{1}}\n"})
         os.utime(main.with_suffix(".aux"), (1e9, 1e9))
         result = document(load(main), Config())
-        self.assertEqual(result.chapters[0].text, "?? [?]")
+        self.assertEqual(result.chapters[0].text, "??")
         self.assertEqual(result.warnings, [
             "main.aux is older than main.tex: compile the paper again to "
             "update the numbers",
             "labels not in main.aux, printed as ??: a",
-            "citations not in main.aux, printed as [?]: b"])
+            "citations not in main.aux, left out (check the text around "
+            "them): b"])
         with self.assertRaises(FileNotFoundError):
             document(load(main), Config(), aux=main.parent / "build/main.aux")
 
-    def test_biblatex(self):
-        result = self.text("\\cite{moss}",
-                           preamble="\\usepackage{biblatex}\n",
-                           aux="\\abx@aux@cite{0}{moss}\n")
-        self.assertEqual(result.chapters[0].text, "[?]")
-        self.assertIn("uses biblatex", result.warnings[0])
+    def test_biblatex_numbers_from_the_bbl(self):
+        aux = "\\abx@aux@cite{0}{moss}\n"
+        result = self.text(
+            "\\cite{moss,leaf} and \\textcite{moss}.\n\\begin{refsection}\n"
+            "\\cite{moss}.\n\\end{refsection}\nAgain \\cite{leaf}.",
+            preamble="\\usepackage{biblatex}\n", aux=aux,
+            files={"main.bbl": BBL})
+        self.assertEqual(result.chapters[0].text,
+                         "[2, 1] and Moss and Lichen [2]. [1]. Again [1].")
+        self.assertEqual(result.warnings, [])
+        # refsection=chapter: each chapter numbers its citations anew.
+        result = self.text("\\cite{moss}\n\\chapter{A}\n\\cite{moss}",
+                           preamble="\\usepackage[refsection=chapter]"
+                                    "{biblatex}\n", aux=aux,
+                           files={"main.bbl": BBL}, documentclass="report")
+        self.assertEqual([c.text for c in result.chapters],
+                         ["[2]", "1 A\n\n[1]"])
+
+    def test_biblatex_without_numbers(self):
+        cases = [("", {}, "main.bbl not found: run biber (as latexmk does) "
+                          "to get the numbers of citations; texlens leaves "
+                          "citations out"),
+                 ("[style=authoryear]", {"main.bbl": BBL},
+                  "the biblatex style authoryear does not number citations: "
+                  "texlens leaves them out")]
+        for options, files, warning in cases:
+            with self.subTest(options=options):
+                result = self.text("Moss~\\cite{moss}.",
+                                   preamble=f"\\usepackage{options}"
+                                            "{biblatex}\n",
+                                   aux="\\abx@aux@cite{0}{moss}\n",
+                                   files=files)
+                self.assertEqual(result.chapters[0].text, "Moss.")
+                self.assertEqual(result.warnings, [warning])
 
 
 class WriteTest(TextCase):

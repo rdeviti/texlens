@@ -1,6 +1,7 @@
 """The numbers of a compiled paper, from its .aux file: of labels,
-citations, headings, and captions. With them, texlens prints references
-and citations as the PDF shows them."""
+citations, headings, and captions (and, with biblatex, from the .bbl file
+that biber writes). With them, texlens prints references and citations as
+the PDF shows them."""
 
 from __future__ import annotations
 
@@ -11,9 +12,14 @@ from pathlib import Path
 from .latex import find_calls, newtheorems, read_group
 
 _COMMAND = re.compile(r"\\(?:(newlabel|bibcite|@input|@writefile)"
-                      r"(?![A-Za-z@])|(abx@aux@))")
+                      r"(?![A-Za-z@])|abx@aux@([A-Za-z@]+))")
 _NUMBERLINE = re.compile(r"\\[A-Za-z@]*numberline\s*(?=\{)")
 _CONTENTSLINE = re.compile(r"\\contentsline\s*(?=\{)")
+_BBL = re.compile(r"\\refsection\s*\{([^{}]*)\}"
+                  r"|\\datalist\s*\[entry\]\s*\{([^{}]*)\}"
+                  r"|\\entry\s*\{([^{}]*)\}")
+_FIELD = re.compile(r"\\field\s*\{([^{}]*)\}\s*\{((?:[^{}]|\{[^{}]*\})*)\}")
+_FAMILY = re.compile(r"\bfamily=\{((?:[^{}]|\{[^{}]*\})*)\}")
 
 
 def package(name: str) -> re.Pattern:
@@ -50,6 +56,23 @@ class Entry:
 
 
 @dataclass
+class BibEntry:
+    """An entry of the bibliography, as biber writes it for biblatex."""
+    alpha: str = ""  # the label of alphabetic styles, as "ML20b"
+    names: list[str] = field(default_factory=list)  # family names (LaTeX)
+    year: str = ""
+
+
+@dataclass
+class Bibliography:
+    """The .bbl file that biber writes for biblatex: the entries of each
+    refsection, in the order of each of its lists (the order of the
+    bibliography, which numbers the entries)."""
+    lists: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    entries: dict[tuple[str, str], BibEntry] = field(default_factory=dict)
+
+
+@dataclass
 class Aux:
     path: Path
     labels: dict[str, Label] = field(default_factory=dict)
@@ -57,7 +80,13 @@ class Aux:
     # Entries of the table of contents ("toc"), the lists of figures
     # ("lof") and tables ("lot"), and so on, in order.
     lists: dict[str, list[Entry]] = field(default_factory=dict)
-    biblatex: bool = False  # biblatex keeps its citation labels elsewhere
+    # biblatex keeps its citation labels in the .bbl file. The .aux file
+    # gives, by (refsection, key), the list that numbers an entry, and its
+    # number with the defernumbers option.
+    biblatex: bool = False
+    bbl: Bibliography | None = None
+    contexts: dict[tuple[str, str], str] = field(default_factory=dict)
+    numbers: dict[tuple[str, str], str] = field(default_factory=dict)
 
 
 def _groups(text: str, i: int = 0, limit: int = 5) -> list[str]:
@@ -70,15 +99,70 @@ def _groups(text: str, i: int = 0, limit: int = 5) -> list[str]:
     return out
 
 
+def _decode(data: bytes) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("latin-1")
+
+
 def read_aux(path) -> Aux:
     """Read a .aux file and the .aux files of the chapters that it inputs,
-    which \\include writes next to it."""
+    which \\include writes next to it; with biblatex, also the .bbl file
+    next to it, if biber wrote one."""
     aux, kinds = Aux(Path(path)), {}
     _read(aux.path, aux, kinds, set())
     for key, kind in kinds.items():
         if key in aux.labels:
             aux.labels[key].kind = kind
+    bbl = aux.path.with_suffix(".bbl")
+    if aux.biblatex and bbl.is_file():
+        aux.bbl = read_bbl(bbl)
     return aux
+
+
+def read_bbl(path) -> Bibliography:
+    """The entries of a .bbl file that biber wrote."""
+    text = _decode(Path(path).read_bytes())
+    bib, refsection, name = Bibliography(), "0", ""
+    for m in _BBL.finditer(text):
+        if m.group(1) is not None:
+            refsection = m.group(1).strip()
+        elif m.group(2) is not None:
+            name = m.group(2).strip()
+            bib.lists.setdefault((refsection, name), [])
+        else:
+            key = m.group(3).strip()
+            bib.lists.setdefault((refsection, name), []).append(key)
+            end = text.find("\\endentry", m.end())
+            if (refsection, key) not in bib.entries:
+                bib.entries[(refsection, key)] = _bib_entry(
+                    text[m.end():end if end > 0 else len(text)])
+    return bib
+
+
+def _bib_entry(text: str) -> BibEntry:
+    fields = dict(_FIELD.findall(text))
+    alpha = fields.get("labelalpha", "")
+    if alpha and fields.get("extraalpha", "").isdigit():  # 2 -> "b"
+        alpha += _letters(int(fields["extraalpha"]))
+    names = []
+    found = re.search(r"\\name\s*\{" + re.escape(fields.get(
+        "labelnamesource", "author")) + r"\}\s*\{\d*\}\s*\{[^{}]*\}\s*", text)
+    group = found and read_group(text, found.end())
+    if group:
+        names = [n.strip() for n in _FAMILY.findall(group[0])]
+    return BibEntry(alpha, names, fields.get("labelyear")
+                    or fields.get("year", ""))
+
+
+def _letters(n: int) -> str:
+    """1 -> a, 2 -> b, ..., 27 -> aa, as biblatex's extra letters."""
+    out = ""
+    while n > 0:
+        n, r = divmod(n - 1, 26)
+        out = chr(ord("a") + r) + out
+    return out
 
 
 def _read(path: Path, aux: Aux, kinds: dict[str, str], seen: set):
@@ -86,14 +170,15 @@ def _read(path: Path, aux: Aux, kinds: dict[str, str], seen: set):
     if real in seen:
         return
     seen.add(real)
-    data = path.read_bytes()
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = data.decode("latin-1")
+    text = _decode(path.read_bytes())
     for m in _COMMAND.finditer(text):
-        if m.group(2):
+        if m.group(2):  # biblatex: \abx@aux@...
             aux.biblatex = True
+            args = [a.strip() for a in _groups(text, m.end(), 5)]
+            if m.group(2) == "number" and len(args) == 5:
+                aux.numbers[args[2], args[1]] = args[4]
+            elif m.group(2) == "defaultrefcontext" and len(args) >= 3:
+                aux.contexts[args[0], args[1]] = args[2]
             continue
         name, args = m.group(1), _groups(text, m.end(), 2)
         if name == "@input" and args:
@@ -186,6 +271,13 @@ _TEXTUAL = {"citet", "Citet", "textcite", "Textcite", "citealt", "Citealt"}
 _AUTHORS = {"citeauthor", "Citeauthor"}
 _YEARS = {"citeyear", "citeyearpar"}
 _BARE = {"citealp", "Citealp", "citenum"}
+# biblatex styles whose citations are numbers, besides those named
+# numeric...; the styles named alphabetic... print labels such as [ML20].
+NUMERIC_STYLES = {"ieee", "nature", "science", "phys", "vancouver", "lncs",
+                  "trad-plain", "trad-unsrt", "trad-abbrv"}
+# Where biblatex's refsection option starts a new refsection.
+_REFSECTION_LEVELS = ["part", "chapter", "section", "subsection",
+                      "subsubsection"]
 
 
 def _upper_first(text: str) -> str:
@@ -205,15 +297,26 @@ def _join(items: list[str]) -> str:
 
 class References:
     """What references and citations print, as LaTeX code: from the .aux
-    file, the packages that the preamble loads, and the paper's macros.
-    Without a .aux file, references print ?? and citations [?], as LaTeX
-    does before the first run."""
+    file (and biblatex's .bbl file), the packages that the preamble loads,
+    and the paper's macros. A reference that the .aux file lacks prints ??,
+    as in LaTeX; a citation without a number prints nothing."""
 
     def __init__(self, aux: Aux | None, preamble: str, macros: dict):
         self.aux = aux
         self.macros = macros  # name -> Definition, e.g. \sectionautorefname
-        self.biblatex = bool(aux and aux.biblatex) or bool(
-            package("biblatex").search(preamble))
+        biblatex = package("biblatex").search(preamble)
+        self.biblatex = bool(aux and aux.biblatex) or bool(biblatex)
+        options = (biblatex and biblatex.group("options")) or ""
+        style = (re.search(r"\bcitestyle\s*=\s*([\w-]+)", options)
+                 or re.search(r"\bstyle\s*=\s*([\w-]+)", options))
+        self.style = style.group(1) if style else "numeric"
+        self.alphabetic = "alpha" in self.style
+        # Whether biblatex's citations have labels that texlens can print.
+        self.labelled = self.alphabetic or (
+            "numeric" in self.style or self.style in NUMERIC_STYLES
+            or self.style.startswith("chem-"))
+        level = re.search(r"\brefsection\s*=\s*(\w+)(\+?)", options)
+        self.refsection = level.groups() if level else ("none", "")
         cleveref = package("cleveref").search(preamble)
         options = (cleveref and cleveref.group("options")) or ""
         self.capitalise = bool(re.search(r"\bcapitali[sz]e\b", options))
@@ -338,35 +441,75 @@ class References:
         name = found_names[1 if plural else 0]
         return name.lower() if lower else name
 
-    def citation(self, key: str) -> Citation | None:
+    def starts_refsection(self, level: str) -> bool:
+        """Whether a heading of `level` (such as "chapter") starts a new
+        refsection, as with biblatex's option refsection=chapter."""
+        name, higher = self.refsection
+        if name not in _REFSECTION_LEVELS or level not in _REFSECTION_LEVELS:
+            return False
+        if higher:  # refsection=chapter+: at every \part and \chapter
+            return (_REFSECTION_LEVELS.index(level)
+                    <= _REFSECTION_LEVELS.index(name))
+        return level == name
+
+    def citation(self, key: str, refsection: str = "0") -> Citation | None:
+        """The label of a cited entry: from \\bibcite in the .aux file, or,
+        with biblatex, from the .bbl file. None if there is none."""
         key = key.strip()
-        if self.biblatex or self.aux is None:
+        if self.aux is None:
             return None
-        found = self.aux.citations.get(key)
+        if not self.biblatex:
+            found = self.aux.citations.get(key)
+        elif self.aux.bbl is None or not self.labelled:
+            return None  # texlens warns once about these
+        else:
+            found = self._bbl_citation(key, refsection)
         if found is None and key not in self.missing_citations:
             self.missing_citations.append(key)
         return found
 
+    def _bbl_citation(self, key: str, refsection: str) -> Citation | None:
+        bbl, aux = self.aux.bbl, self.aux
+        entry = bbl.entries.get((refsection, key))
+        if entry is None:
+            return None
+        if self.alphabetic:
+            label = entry.alpha
+        elif (refsection, key) in aux.numbers:  # defernumbers
+            label = aux.numbers[refsection, key]
+        else:  # the position in the bibliography, as biblatex numbers it
+            keys = bbl.lists.get((refsection, aux.contexts.get(
+                (refsection, key), ""))) or next(
+                (v for (rs, _), v in bbl.lists.items()
+                 if rs == refsection and key in v), [])
+            label = str(keys.index(key) + 1) if key in keys else ""
+        return Citation(label, entry.year, _name_list(entry.names)) \
+            if label else None
+
     def cite(self, command: str, keys: list[str], notes: list[str],
-             star: bool = False) -> str:
-        """What a citation command prints, as the standard styles and
-        natbib print numbered citations: [1, 2], or Author [1] for
-        \\citet."""
+             star: bool = False, refsection: str = "0") -> str:
+        """What a citation command prints, as the standard styles, natbib,
+        and biblatex's numeric styles print it: [1, 2], or Author [1] for
+        \\citet. Entries without a label are left out, and so is a citation
+        with none."""
         before, after = (notes + ["", ""])[:2] if len(notes) != 1 \
             else ("", notes[0])
-        found = [self.citation(k) for k in keys if k.strip()]
-        labels = [c.label if c else "?" for c in found]
-        if labels and before:
+        found = [c for c in (self.citation(k, refsection) for k in keys
+                             if k.strip()) if c is not None]
+        if not found:
+            return ""
+        labels = [c.label for c in found]
+        if before:
             labels[0] = f"{before}~{labels[0]}"
-        if labels and after:
+        if after:
             labels[-1] = f"{labels[-1]}, {after}"
         capital = _upper_first if command[0].isupper() else str
         if command in _AUTHORS:
-            return capital(", ".join(self._authors(c, star) or "?"
-                                     for c in found))
+            return capital(", ".join(filter(None, (self._authors(c, star)
+                                                   for c in found))))
         if command in _YEARS:
-            text = ", ".join((c.year if c else "") or "?" for c in found)
-            return f"({text})" if command == "citeyearpar" else text
+            text = ", ".join(filter(None, (c.year for c in found)))
+            return f"({text})" if command == "citeyearpar" and text else text
         if command in _TEXTUAL:
             parts = []
             for c, label in zip(found, labels):
@@ -375,11 +518,20 @@ class References:
                     label = f"[{label}]"
                 parts.append(f"{authors}~{label}" if authors else label)
             return ", ".join(parts)
-        text = ", ".join(labels)
+        text = ("; " if self.biblatex and self.alphabetic else ", ").join(
+            labels)
         return text if command in _BARE else f"[{text}]"
 
     @staticmethod
-    def _authors(found: Citation | None, full: bool) -> str:
-        if found is None:
-            return ""
+    def _authors(found: Citation, full: bool) -> str:
         return (full and found.all_authors) or found.authors
+
+
+def _name_list(names: list[str]) -> str:
+    """Family names as biblatex lists them in citations: "A", "A and B",
+    "A, B, and C", or "A et al." for more than three."""
+    if len(names) > 3:
+        return f"{names[0]} et~al."
+    if len(names) == 3:
+        return f"{names[0]}, {names[1]}, and {names[2]}"
+    return " and ".join(names)
