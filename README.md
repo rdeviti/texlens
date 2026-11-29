@@ -17,16 +17,16 @@ Then, texlens can:
 - **list revised passages** (`texlens changes`), such as the text of each
   `\rev{...}`, section by section, for example to write or check a list of
   changes for a revision;
+- **build a PDF of the changes** since a git commit (`texlens diff`), with
+  the new text in red, for example to show reviewers what a revision
+  changed;
 - **print the abstract as plain text** (`texlens abstract`), with your macros
   expanded and without notes, citations, or formatting, ready to paste into a
   submission form;
 - **write the whole paper as plain text** (`texlens text`), one `.txt` file
   per chapter, with the numbers of references and citations as the PDF shows
   them;
-- **list your macros** (`texlens macros`) and whether they are counted or not;
-- **build a PDF of the changes** since a git commit (`texlens diff`), with
-  the new text in red, for example to show reviewers what a revision
-  changed.
+- **list your macros** (`texlens macros`) and whether they are counted or not.
 
 > **Your paper stays on your computer.** texlens runs locally, makes no
 > network connections, and it collects no data. It reads the files of your
@@ -83,6 +83,9 @@ Our command `texlens diff` needs git, a LaTeX distribution, and its tools
 latexdiff and latexmk. They come with MacTeX, with a full TeX Live, and with
 MiKTeX; on Debian and Ubuntu, run `sudo apt install latexdiff latexmk`.
 
+Our command `texlens text` needs no other tools, but it takes the numbers of
+references and citations from your compiled paper: compile it first.
+
 To check that texlens is installed, run `texlens --version`.
 
 ## Quick start
@@ -97,12 +100,12 @@ texlens finds your main file: `main.tex`, or else the only `.tex` file with
 `\documentclass`. To choose it yourself, pass it as `texlens words paper.tex`
 or `texlens words ~/papers/draft`.
 
-In the same way, run `texlens notes` to list the notes to coauthors,
-`texlens changes` for the revised passages, `texlens abstract` for the
-abstract, `texlens text` for the whole text, and `texlens macros` for your
-macros. If your paper is in git,
+In the same way, run `texlens notes` to list the notes to coauthors and
+`texlens changes` for the revised passages. If your paper is in git,
 `texlens diff HEAD~3` builds a PDF with the changes of the last three commits
-in red.
+in red. `texlens abstract` prints the abstract as plain text,
+`texlens text` writes the whole paper as plain text, and `texlens macros`
+lists your macros.
 Since most papers define custom macros (e.g., `\fixme{...}` for notes),
 you can describe them with options or in a
 [`texlens.toml`](#configuration) file. See the example below.
@@ -119,17 +122,17 @@ you can describe them with options or in a
    settings of texlens, the settings win.
 3. For `notes` and `changes`, it finds the calls of your macros, and numbers
    the sections as LaTeX does by default.
-4. For `abstract`, it converts the text of the `abstract` environment (or of
+4. For `diff`, it takes two versions of the paper from git, compares the
+   text that reaches the PDF paragraph by paragraph with latexdiff, and
+   compiles the new version with the changes in red.
+5. For `abstract`, it converts the text of the `abstract` environment (or of
    `\abstract{...}`) to plain text: it expands the macros that your preamble
    defines, keeps the text of formatting commands and changes, and drops
    notes, citations, and labels.
-5. For `text`, it converts the whole document in the same way, chapter by
+6. For `text`, it converts the whole document in the same way, chapter by
    chapter, but keeps its structure (headings, paragraphs, lists, formulas,
    captions, and footnotes) and prints references and citations with the
    numbers that LaTeX wrote to the `.aux` file of the compiled paper.
-6. For `diff`, it takes two versions of the paper from git, compares the
-   text that reaches the PDF paragraph by paragraph with latexdiff, and
-   compiles the new version with the changes in red.
 
 ## Example
 
@@ -271,6 +274,72 @@ $ texlens changes --change rev --summary
 ```
 
 As for `notes`, `--full` prints long passages in full.
+
+### Show what changed: `texlens diff`
+
+For a revision, reviewers and coauthors often want to see what changed since
+the version they read. If your paper is in git, `texlens diff BASE` builds
+the PDF of the paper as committed (`HEAD`), with every change since the
+commit `BASE` in red:
+
+```console
+$ texlens diff submitted
+repository paper
+  1a2b3c4 2026-03-01 Submitted version
+  -> 9f8e7d6 2026-05-20 Address the reviews
+  marked main.tex
+  marked sections/method.tex
+2 files with changes
+compiling ...
+wrote main_revision_1a2b3c4d_0103.pdf
+```
+
+`BASE` can be any commit: a hash, a tag such as `submitted` above, or
+`HEAD~3`. The PDF is named after the main file, the base commit, and its
+date (day and month); choose another name with `-o FILE`.
+
+In red are the words that were added or changed, new citations and
+references (`[4]`, `Figure 2`), new footnotes, including their marks, and
+new paragraphs, figures, tables, and headings, including their entries in
+the table of contents. Deleted text is left out, so the PDF has the same text
+as the paper at `HEAD`; with `--show-deletions`, it is printed in red and
+struck through instead. Text that moved, within a file or to another one, is
+marked only where it was also edited, and so is a paragraph split in two or
+two paragraphs merged into one.
+
+texlens compares only the text that reaches the PDF: it leaves out comments,
+hidden text, and the branches of `\newif` switches that the preamble turns
+off (see [Which text texlens skips](#which-text-texlens-skips)). It compares
+each file paragraph by paragraph, so that latexdiff does not match words
+across paragraphs or figures, and then compiles the paper with latexmk, with
+pdfLaTeX unless a `latexmkrc` next to the main file sets `$pdf_mode`.
+
+A few things to know:
+
+- **Committed files only.** texlens takes both versions from git into a
+  temporary directory: your working tree is not touched, and changes that
+  are not committed are left out.
+- **Several repositories.** A paper may include files from another git
+  repository, as in `\input{\shared/method}` with
+  `\newcommand{\shared}{../shared-text}`. texlens finds every repository
+  that the paper reads from. `BASE` may be a commit of any of them; each
+  other repository is taken at its last commit not newer than `BASE`.
+- **Not marked.** Changes in the preamble and in macro definitions (they
+  show only through their effect), in figures, and in the bibliography (a
+  new citation shows as a red number), as well as the text of deleted files,
+  which has no place in the new version. Under `[diff] unmarked` in
+  [`texlens.toml`](#the-settings-file), list files to take as they are, such
+  as TikZ drawings kept in `.tex` files.
+- **When something may be unmarked,** texlens warns and exits with status 1
+  (the PDF is still written): when LaTeX reports errors, when an included
+  file cannot be found, and when a `.tex` file next to the included ones
+  changed although no version includes it. The last one catches files that
+  your paper loads in a way texlens cannot follow, such as a macro that takes
+  the file name. If the paper leaves such a file out on purpose, list it
+  under `[diff] not_in_document`. texlens also warns about a file that
+  includes itself, directly or through other files: it follows such a loop
+  only once. LaTeX would never finish reading it, unless the file stops
+  itself with `\endinput`, as include guards do.
 
 ### Copy the abstract: `texlens abstract`
 
@@ -418,72 +487,6 @@ texlens replaces the files that it wrote before, but never a file of the
 paper. It prints the name and the number of words of each file on the error
 output, or, with `--json`, as JSON.
 
-### Show what changed: `texlens diff`
-
-For a revision, reviewers and coauthors often want to see what changed since
-the version they read. If your paper is in git, `texlens diff BASE` builds
-the PDF of the paper as committed (`HEAD`), with every change since the
-commit `BASE` in red:
-
-```console
-$ texlens diff submitted
-repository paper
-  1a2b3c4 2026-03-01 Submitted version
-  -> 9f8e7d6 2026-05-20 Address the reviews
-  marked main.tex
-  marked sections/method.tex
-2 files with changes
-compiling ...
-wrote main_revision_1a2b3c4d_0103.pdf
-```
-
-`BASE` can be any commit: a hash, a tag such as `submitted` above, or
-`HEAD~3`. The PDF is named after the main file, the base commit, and its
-date (day and month); choose another name with `-o FILE`.
-
-In red are the words that were added or changed, new citations and
-references (`[4]`, `Figure 2`), new footnotes, including their marks, and
-new paragraphs, figures, tables, and headings, including their entries in
-the table of contents. Deleted text is left out, so the PDF has the same text
-as the paper at `HEAD`; with `--show-deletions`, it is printed in red and
-struck through instead. Text that moved, within a file or to another one, is
-marked only where it was also edited, and so is a paragraph split in two or
-two paragraphs merged into one.
-
-texlens compares only the text that reaches the PDF: it leaves out comments,
-hidden text, and the branches of `\newif` switches that the preamble turns
-off (see [Which text texlens skips](#which-text-texlens-skips)). It compares
-each file paragraph by paragraph, so that latexdiff does not match words
-across paragraphs or figures, and then compiles the paper with latexmk, with
-pdfLaTeX unless a `latexmkrc` next to the main file sets `$pdf_mode`.
-
-A few things to know:
-
-- **Committed files only.** texlens takes both versions from git into a
-  temporary directory: your working tree is not touched, and changes that
-  are not committed are left out.
-- **Several repositories.** A paper may include files from another git
-  repository, as in `\input{\shared/method}` with
-  `\newcommand{\shared}{../shared-text}`. texlens finds every repository
-  that the paper reads from. `BASE` may be a commit of any of them; each
-  other repository is taken at its last commit not newer than `BASE`.
-- **Not marked.** Changes in the preamble and in macro definitions (they
-  show only through their effect), in figures, and in the bibliography (a
-  new citation shows as a red number), as well as the text of deleted files,
-  which has no place in the new version. Under `[diff] unmarked` in
-  [`texlens.toml`](#the-settings-file), list files to take as they are, such
-  as TikZ drawings kept in `.tex` files.
-- **When something may be unmarked,** texlens warns and exits with status 1
-  (the PDF is still written): when LaTeX reports errors, when an included
-  file cannot be found, and when a `.tex` file next to the included ones
-  changed although no version includes it. The last one catches files that
-  your paper loads in a way texlens cannot follow, such as a macro that takes
-  the file name. If the paper leaves such a file out on purpose, list it
-  under `[diff] not_in_document`. texlens also warns about a file that
-  includes itself, directly or through other files: it follows such a loop
-  only once. LaTeX would never finish reading it, unless the file stops
-  itself with `\endinput`, as include guards do.
-
 ## Configuration
 
 ### The settings file
@@ -540,9 +543,9 @@ each command.
 
 | Option | In `texlens.toml` | Meaning |
 |---|---|---|
-| `--note NAME` | `[macros] notes` | `\NAME{...}` is a note to coauthors: its text is not counted, and `notes` lists it. `\todo` is always treated this way. |
-| `--change NAME` | `[macros] changes` | `\NAME{...}` marks revised text: its text is counted, and `changes` lists it. |
-| `--ignore NAME` | `[macros] ignore` | The argument of `\NAME` is not counted, as for a label or a key. Write `NAME:N` for a macro with N arguments. Reference macros such as `\cref`, `\autoref`, and `\eqref` are always ignored. |
+| `--note NAME` | `[macros] notes` | `\NAME{...}` is a note to coauthors: its text is not counted, `notes` lists it, and `abstract` and `text` leave it out. `\todo` is always treated this way. |
+| `--change NAME` | `[macros] changes` | `\NAME{...}` marks revised text: its text is counted, `changes` lists it, and `abstract` and `text` keep it. |
+| `--ignore NAME` | `[macros] ignore` | The argument of `\NAME` is not counted, as for a label or a key, and `abstract` and `text` leave the macro out. Write `NAME:N` for a macro with N arguments. The word count always ignores reference macros such as `\cref`, `\autoref`, and `\eqref`. |
 | `--word NAME=N` | `[macros.words]` | `\NAME`, a macro without arguments, prints N words: for example, `--word sys=1` for `\newcommand{\sys}{MyTool}`. |
 | — | `[macros.rules]` | A TeXcount rule, for macros that the options above do not cover: for example, `deleted = "[ignore]"` for the `\deleted{...}` macro of the changes package. See [TeXcount's documentation](https://ctan.org/pkg/texcount) for the syntax. |
 | `--false-if NAME` | `[conditionals] false` | Treat the conditional `\NAME` as false: keep only its `\else` branch. Include the `if`, as in `--false-if iffinal` for `\iffinal`. |
@@ -556,13 +559,13 @@ each command.
 | `--texcount CMD` | — | Only for `words`: run TeXcount with CMD, as in `--texcount "perl /path/to/texcount.pl"`. By default, texlens uses the `TEXLENS_TEXCOUNT` environment variable, or `texcount`. |
 | `--keep FILE` | — | Only for `words`: save the text that texlens gives TeXcount, to check what is counted. |
 | `--full`, `--summary` | — | Only for `notes` and `changes`: print the texts in full, or only the totals per section. |
-| `--output-dir DIR` | — | Only for `text`: the folder for the `.txt` files, instead of `MAIN_text` in the current directory. |
-| `--aux FILE` | — | Only for `text`: the `.aux` file of the compiled paper, instead of `MAIN.aux` next to the main file; for example, `build/main.aux` with `latexmk -outdir=build`. |
 | `--show-deletions` | — | Only for `diff`: print deleted text in red and struck through, instead of leaving it out. |
 | `-o FILE`, `--output FILE` | — | Only for `diff`: the PDF to write, instead of `MAIN_revision_BASE_DDMM.pdf` in the current directory. |
 | `--keep` | — | Only for `diff`: keep the temporary directory with both versions and the marked files, and print its path. |
 | — | `[diff] not_in_document` | Only for `diff`: files that the paper leaves out on purpose, so that their changes do not cause a warning. |
 | — | `[diff] unmarked` | Only for `diff`: included files to take as they are, without marking their changes. |
+| `--output-dir DIR` | — | Only for `text`: the folder for the `.txt` files, instead of `MAIN_text` in the current directory. |
+| `--aux FILE` | — | Only for `text`: the `.aux` file of the compiled paper, instead of `MAIN.aux` next to the main file; for example, `build/main.aux` with `latexmk -outdir=build`. |
 | `--config FILE` | — | Read the settings from FILE instead of the `texlens.toml` next to the main file. |
 | `--json` | — | Print the result as JSON: an object with the result under the name of the command (as in `"notes": [...]`) and the list of `"warnings"`. |
 
@@ -677,6 +680,13 @@ The tests cover:
 - **word counts:** the counted range, the settings and rules given to
   TeXcount, `%TC:ignore` regions, and, with TeXcount, the counts of the test
   paper and of a paper without hidden text, which must equal TeXcount's own;
+- **diff:** cleaning the text as LaTeX reads it (comments, verbatim text and
+  URLs, hidden environments, switches inline and nested, other conditionals,
+  and macros that only look like conditionals); following includes whose
+  paths use macros, skipping hidden branches; aligning split, merged, moved,
+  and new paragraphs; choosing the commits of two repositories; and, with
+  LaTeX, building the PDF of a paper spread over two repositories, with the
+  warnings for files that no version includes;
 - **the abstract:** finding it (also in included files and in the
   preamble); expanding macros, with optional arguments, conditionals, and
   macros that never stop; notes, changes, citations, and references;
@@ -689,20 +699,12 @@ The tests cover:
   and citations without a number left out; headings, lists, display math,
   floats and their captions, theorems, footnotes, and the title page;
   chapters, appendices, parts, and front matter, numbered from the table of
-  contents; missing and
-  out-of-date `.aux` files; file names, and never overwriting the paper's
-  files; and, with LaTeX, a paper compiled with latexmk, whose numbers must
-  match the PDF;
+  contents; missing and out-of-date `.aux` files; file names, and never
+  overwriting the paper's files; and, with LaTeX, a paper compiled with
+  latexmk, whose numbers must match the PDF;
 - **the command line:** the output of each command, `--summary` and
   `--json`, warnings, and errors such as a missing main file or a missing
-  TeXcount;
-- **diff:** cleaning the text as LaTeX reads it (comments, verbatim text and
-  URLs, hidden environments, switches inline and nested, other conditionals,
-  and macros that only look like conditionals); following includes whose
-  paths use macros, skipping hidden branches; aligning split, merged, moved,
-  and new paragraphs; choosing the commits of two repositories; and, with
-  LaTeX, building the PDF of a paper spread over two repositories, with the
-  warnings for files that no version includes.
+  TeXcount.
 
 The tests that run TeXcount are skipped if it is not installed; set
 `TEXLENS_REQUIRE_TEXCOUNT=1` to make them fail instead. Likewise, the tests
@@ -714,8 +716,8 @@ read `texlens.toml` files need the tomli package, which `pip install .`
 installs.
 
 All tests pass with TeXcount 3.1.1 on Linux (Ubuntu 24.04), with Python 3.10
-to 3.13, and on macOS 26, with Python 3.11. texlens has not been tested on
-Windows yet.
+to 3.14, and on macOS 26, with Python 3.11 and 3.13. texlens has not been
+tested on Windows yet.
 
 ## Contributing
 
