@@ -438,10 +438,12 @@ In the text files:
 - **Math** is written as text where texlens can: it expands your macros in
   it, and writes symbols, letters such as 𝒜 and ℝ, simple fractions and
   roots, and scripts, in Unicode where Unicode has them and with `_` and `^`
-  where it does not: `$\frac{d_i}{t_i}$` gives `d_i/t_i`, and with
-  `\newcommand{\nshell}{n_{\mathrm{shell}}}`, `$\sqrt{\nshell}$` gives
-  `√n_shell`. Other math, such as an `array`, stays LaTeX, with your macros
-  expanded so that it reads on its own, and a warning.
+  where it does not, for every script of that formula: `$x_1$` gives `x₁`,
+  but `$x_1, \dots, x_k$` gives `x_1, ..., x_k`, and `$\frac{d_i}{t_i}$`
+  gives `d_i/t_i`. With `\newcommand{\nshell}{n_{\mathrm{shell}}}`,
+  `$\sqrt{\nshell}$` gives `√n_shell`. Other math, such as an `array`,
+  stays LaTeX, with your macros expanded so that it reads on its own, and a
+  warning.
 - **Figures and tables** are left out, but their captions are kept as
   paragraphs, as in `Figure 1.1: A shell.`, followed by the captions of
   their subfigures, as in `(a) A spiral.`
@@ -467,8 +469,9 @@ In the text files:
   biblatex styles that do not number citations, such as `authoryear`. A
   reference without a number prints `??`, as in LaTeX.
 - **Left out**, as in the abstract: hidden text, notes, labels, and
-  formatting; also the bibliography, the table of contents, the content of
-  tables and pictures (`tabular`, `tikzpicture`), and code.
+  formatting; also the bibliography, the table of contents, the lists of
+  figures and tables (a chapter that holds only one of these gets no file),
+  the content of tables and pictures (`tabular`, `tikzpicture`), and code.
 
 The numbers come from the `.aux` file next to the main file (`main.aux` for
 `main.tex`), and from the `.aux` files of the chapters that it includes with

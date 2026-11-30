@@ -516,26 +516,37 @@ def _expand_math(text: str, ctx: _Context, depth: int = 0) -> str:
     return "".join(out)
 
 
-def _body_script(m) -> str:
+# Scripts that mark a symbol rather than index it or raise it to a power,
+# as in x*, f′, Aᵀ, ℝ⁺, and ℝ₊: written so in every formula.
+_MARKS = {"^": {"*": "*", "∗": "∗", "⋆": "⋆", "′": "′", "′′": "′′",
+                "⊤": "ᵀ", "+": "⁺", "-": "⁻"},
+          "_": {"+": "₊", "-": "₋"}}
+
+
+def _body_script(m, unicode: bool = True) -> str:
     """A subscript or superscript as text: in Unicode if it can be (x²),
     else as _ or ^ and the script (n_shell, 2^k, x_(n-1), e^(-rt))."""
     sign, content = m.group(1), (m.group(2) if m.group(2) is not None
                                  else m.group(3))
     plain = content.replace(" ", "")
+    if plain in _MARKS[sign]:
+        return _MARKS[sign][plain]
     table = SUPERSCRIPTS if sign == "^" else SUBSCRIPTS
-    if plain and all(ch in table for ch in plain):
+    if unicode and plain and all(ch in table for ch in plain):
         return "".join(table[ch] for ch in plain)
-    if sign == "^" and plain in ("*", "∗", "⋆", "′", "′′"):
-        return plain
-    if sign == "^" and plain == "⊤":
-        return "ᵀ"
     if not plain or re.search(r"[{}\\$]", plain):
         return m.group(0)  # not written as text yet
     mark = _SUB if sign == "_" else _SUP
-    word = sign == "_" and re.fullmatch(r"[A-Za-z0-9]+", plain)
+    word = re.fullmatch(r"[A-Za-z0-9]+" if sign == "_" else r"[0-9]+", plain)
     if len(plain) == 1 or word:
-        return mark + plain  # as n_shell, r_w, or 2^k
-    return f"{mark}({plain})"  # as x_(n-1) or e^(-rt)
+        return mark + plain  # as n_shell, r_w, 2^k, or 10^12
+    return f"{mark}({' '.join(content.split())})"  # x_(n-1), max_(g ∈ 𝒢)
+
+
+def _ascii_script(m) -> str:
+    """A script with _ or ^ even where Unicode has it, as in x_1, ..., x_k:
+    a formula writes all its scripts in one way."""
+    return _body_script(m, unicode=False)
 
 
 def _operand(text: str) -> str:
@@ -575,6 +586,30 @@ def _apart(m, value: str) -> str:
     return value
 
 
+def _math_text(text: str, script) -> str:
+    """Math with the commands and the scripts that texlens knows written
+    as text, from the innermost groups out."""
+    for _ in range(20):
+        new = re.sub(r"\\([A-Za-z]+)(\s*)", _math_symbol, text)
+        new = _MATH_WORDS.sub(lambda m: _apart(m, m.group(1)), new)
+        new = _MATH_FONT.sub(lambda m: _MATH_FONTS[m.group(1)].get(
+            m.group(2) or m.group(3), m.group(2) or m.group(3)), new)
+        new = _MATH_ACCENT.sub(lambda m: _apart(m, (m.group(2) or m.group(3))
+                                                + _MATH_ACCENTS[m.group(1)]),
+                               new)
+        new = _BODY_SCRIPT.sub(script, new)
+        new = _FRACTION.sub(lambda m: f"{_operand(m.group(1))}/"
+                            f"{_operand(m.group(2))}", new)
+        new = _ROOT.sub(lambda m: "√" + _operand(m.group(1) or m.group(2)),
+                        new)
+        new = _BINOMIAL.sub(lambda m: f"({m.group(1).strip()} choose "
+                            f"{m.group(2).strip()})", new)
+        if new == text:
+            break
+        text = new
+    return text
+
+
 def _body_math(content: str, source: str, ctx: _Context) -> str:
     """Math in the body as text, if texlens can write it; else its LaTeX,
     with the paper's macros expanded, and a warning."""
@@ -586,24 +621,10 @@ def _body_math(content: str, source: str, ctx: _Context) -> str:
     # TeX ignores spaces in math: none before a closing delimiter (⟨u⟩).
     text = re.sub(r"\s+(\\(?:rVert|rvert|rceil|rfloor|rangle|rrbracket)"
                   r"(?![A-Za-z]))", r"\1", text)
-    for _ in range(20):  # from the innermost groups out
-        new = re.sub(r"\\([A-Za-z]+)(\s*)", _math_symbol, text)
-        new = _MATH_WORDS.sub(lambda m: _apart(m, m.group(1)), new)
-        new = _MATH_FONT.sub(lambda m: _MATH_FONTS[m.group(1)].get(
-            m.group(2) or m.group(3), m.group(2) or m.group(3)), new)
-        new = _MATH_ACCENT.sub(lambda m: _apart(m, (m.group(2) or m.group(3))
-                                                + _MATH_ACCENTS[m.group(1)]),
-                               new)
-        new = _BODY_SCRIPT.sub(_body_script, new)
-        new = _FRACTION.sub(lambda m: f"{_operand(m.group(1))}/"
-                            f"{_operand(m.group(2))}", new)
-        new = _ROOT.sub(lambda m: "√" + _operand(m.group(1) or m.group(2)),
-                        new)
-        new = _BINOMIAL.sub(lambda m: f"({m.group(1).strip()} choose "
-                            f"{m.group(2).strip()})", new)
-        if new == text:
-            break
-        text = new
+    written = _math_text(text, _body_script)
+    if _SUB in written or _SUP in written:  # x₁ and y₂, but x_1, ..., x_k
+        written = _math_text(text, _ascii_script)
+    text = written
     unknown = re.search(r"(?<!\\)[_^]", text)
     text = re.sub(r"(?<!\\)[{}]", "", text)  # braces that only group
     text = re.sub(r"\\([A-Za-z]+|.)", lambda m: BODY_MATH_SYMBOLS.get(
@@ -1490,12 +1511,21 @@ def _heading_line(h, ctx) -> str:
     return f"{_text(h.number, ctx, 0)} {title}".strip()
 
 
+# What prints a list that LaTeX makes: a chapter that holds nothing else,
+# as \chapter*{Contents}\tableofcontents, gets no file.
+_GENERATED = re.compile(
+    r"\\(?:tableofcontents|listof(?:[a-z]+)?|lstlistoflistings|printindex"
+    r"|printglossar(?:y|ies)|printacronyms|printnomenclature|bibliography"
+    r"|printbibliography)(?![A-Za-z])")
+
+
 def document(doc: Document, cfg: Config, aux=None) -> DocumentText:
     """The document as plain text: one Chapter for each chapter, plus one
     for the text before the first chapter, or a single one if the document
     has no chapters. As in `abstract`, hidden text, notes, and formatting
     are left out; so are figures and tables (but not their captions),
-    and the bibliography.
+    the bibliography, and chapters that hold only the table of contents or
+    another list that LaTeX makes.
 
     References and citations print the numbers of the .aux file: `aux`,
     or the .aux file next to the main file."""
@@ -1546,6 +1576,9 @@ def document(doc: Document, cfg: Config, aux=None) -> DocumentText:
     for start, end, chapter in bounds:
         inside = [h for h in heads if start <= h.pos < end]
         text = _convert_part(code, start, end, inside, ctx)
+        if (chapter is not None and "\n\n" not in text.strip()
+                and _GENERATED.search(code.masked, start, end)):
+            continue  # only a table of contents, a list, or a bibliography
         if chapter is None:
             if chapters and not text:
                 continue

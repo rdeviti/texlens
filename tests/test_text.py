@@ -418,6 +418,19 @@ class TextTest(TextCase):
         self.assertIn("kept as LaTeX, as in \\[\\begin{array}{c} "
                       "\\ensuremath{\\mathcal{G}}", result.warnings[1])
 
+    def test_one_notation_for_the_scripts_of_a_formula(self):
+        # Scripts are in Unicode where Unicode has them all; else every
+        # script of that formula is written with _ and ^.
+        # Marks, as in x*, Aᵀ, and ℝ⁺, stay marks.
+        text = self.single(
+            "$r_1(t)$, $g_1, \\dots, g_k$, $h_2$, $M^\\top$, "
+            "$\\sum_{j=1}^n w_j^2 + M^\\top$, $10^{12} + n_{\\mathrm{s}}$, "
+            "$x_1^*$, $20^\\circ + y_j$, $x_\\text{wet}^-$-moss "
+            "and $\\max_{g \\in \\mathcal{G}}$.")
+        self.assertEqual(text, "r₁(t), g_1, ..., g_k, h₂, Mᵀ, "
+                               "∑_(j=1)^n w_j^2 + Mᵀ, 10^12 + n_s, x₁*, "
+                               "20° + y_j, x_wet⁻-moss and max_(g ∈ 𝒢).")
+
     def test_tilde_in_math(self):
         # A tie in math is a space, but \sim prints ~.
         text = self.single("About $\\sim$2 snails, $s \\sim \\mathcal{S}$, "
@@ -573,6 +586,21 @@ class ChapterTest(TextCase):
             "main.aux not found: compile the paper (or point --aux to its "
             ".aux file) to get the numbers of references and citations; "
             "until then, references print ?? and citations are left out"])
+
+    def test_chapters_that_hold_only_a_list_get_no_file(self):
+        # A chapter with only the table of contents, a list of figures, or
+        # the bibliography gets no file; an empty one, as notes to be
+        # written, keeps its file.
+        result = self.text(
+            "\\chapter*{Contents}\\tableofcontents\n"
+            "\\chapter*{Figures}\n% none yet\n\\listoffigures\\clearpage\n"
+            "\\chapter*{Notes}\n\\chapter{Snails}\nMoss.\n"
+            "\\chapter*{Contents of the shell}\nA spiral.\n\n"
+            "\\tableofcontents\n\\chapter*{References}\n"
+            "\\bibliography{refs}\n", documentclass="report")
+        self.assertEqual([c.name for c in result.chapters],
+                         ["notes.txt", "1-snails.txt",
+                          "contents-of-the-shell.txt"])
 
     def test_stale_and_missing_aux(self):
         main = self.project({"main.tex": "\\begin{document}\n\\ref{a} "
