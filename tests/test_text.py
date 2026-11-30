@@ -597,7 +597,10 @@ class ChapterTest(TextCase):
             "\\chapter*{Notes}\n\\chapter{Snails}\nMoss.\n"
             "\\chapter*{Contents of the shell}\nA spiral.\n\n"
             "\\tableofcontents\n\\chapter*{References}\n"
-            "\\bibliography{refs}\n", documentclass="report")
+            "\\bibliography{refs}\n\\chapter*{Algorithms}\\listofalgorithms\n"
+            "\\chapter*{Symbols}\\printnomenclature[2cm]\n"
+            "\\chapter*{Snail kinds}\\listof{snail}{Snail kinds}\n",
+            documentclass="report")
         self.assertEqual([c.name for c in result.chapters],
                          ["notes.txt", "1-snails.txt",
                           "contents-of-the-shell.txt"])

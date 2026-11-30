@@ -114,6 +114,18 @@ _PATH_MACRO = re.compile(
 # A macro in a path: TeX drops the spaces after its name, and {} ends it.
 _PATH_NAME = re.compile(r"\\([A-Za-z@]+)(?:\{\}|[ \t]*)")
 
+
+def expand_path(path: str, macros: dict[str, str]) -> str:
+    """A path with its macros replaced by their bodies, as LaTeX reads
+    \\input{\\paperroot/intro}; macros may use other macros."""
+    for _ in range(5):
+        new = _PATH_NAME.sub(lambda m: macros.get(m.group(1), m.group(0)),
+                             path)
+        if new == path:
+            break
+        path = new
+    return path.strip()
+
 BEGIN_DOCUMENT = re.compile(r"\\begin\s*\{document\}")
 END_DOCUMENT = re.compile(r"\\end\s*\{document\}")
 _DOCUMENTCLASS = re.compile(r"\\documentclass(?![A-Za-z@])")
@@ -585,28 +597,17 @@ class _Reader:
         self._emit("".join(kept), shown, n)
         return ""
 
-    def _expand(self, path: str) -> str:
-        """A path with the macros of self.paths replaced, as LaTeX does in
-        \\input{\\paperroot/intro}."""
-        for _ in range(5):  # macros may use other macros
-            new = _PATH_NAME.sub(lambda m: self.paths.get(m.group(1),
-                                                          m.group(0)), path)
-            if new == path:
-                break
-            path = new
-        return path.strip()
-
     def _include(self, m, shown: str, n: int, here: Path, bases: list[Path]):
         kind = m.lastgroup
         body_only = tex_only = False
         if kind == "import":
-            directory = self._expand(m.group("idir"))
-            name = self._expand(m.group("ifile"))
+            directory = expand_path(m.group("idir"), self.paths)
+            name = expand_path(m.group("ifile"), self.paths)
             base = (here if m.group("isub") else self.root) / directory
             candidates, new_bases = [base], [base]
         else:
-            name = self._expand(m.group("ipath") if kind == "input"
-                                else m.group("ibare"))
+            name = expand_path(m.group("ipath") if kind == "input"
+                               else m.group("ibare"), self.paths)
             command = m.group("icmd") if kind == "input" else "input"
             if (command == "include" and self.includeonly is not None
                     and name not in self.includeonly):

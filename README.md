@@ -470,8 +470,9 @@ In the text files:
   reference without a number prints `??`, as in LaTeX.
 - **Left out**, as in the abstract: hidden text, notes, labels, and
   formatting; also the bibliography, the table of contents, the lists of
-  figures and tables (a chapter that holds only one of these gets no file),
-  the content of tables and pictures (`tabular`, `tikzpicture`), and code.
+  figures, tables, and algorithms, the index and the glossaries (a chapter
+  that holds only one of these gets no file), the content of tables and
+  pictures (`tabular`, `tikzpicture`), and code.
 
 The numbers come from the `.aux` file next to the main file (`main.aux` for
 `main.tex`), and from the `.aux` files of the chapters that it includes with

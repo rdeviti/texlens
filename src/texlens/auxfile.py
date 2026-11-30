@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .latex import find_calls, newtheorems, read_group
+from .latex import LEVELS, find_calls, letters, newtheorems, read_group
 
 _COMMAND = re.compile(r"\\(?:(newlabel|bibcite|@input|@writefile)"
                       r"(?![A-Za-z@])|abx@aux@([A-Za-z@]+))")
@@ -148,7 +148,7 @@ def _bib_entry(text: str) -> BibEntry:
     fields = dict(_FIELD.findall(text))
     alpha = fields.get("labelalpha", "")
     if alpha and fields.get("extraalpha", "").isdigit():  # 2 -> "b"
-        alpha += _letters(int(fields["extraalpha"]))
+        alpha += letters(int(fields["extraalpha"]))
     names = []
     found = re.search(r"\\name\s*\{" + re.escape(fields.get(
         "labelnamesource", "author")) + r"\}\s*\{\d*\}\s*\{[^{}]*\}\s*", text)
@@ -157,15 +157,6 @@ def _bib_entry(text: str) -> BibEntry:
         names = [n.strip() for n in _FAMILY.findall(group[0])]
     return BibEntry(alpha, names, fields.get("labelyear")
                     or fields.get("year", ""))
-
-
-def _letters(n: int) -> str:
-    """1 -> a, 2 -> b, ..., 27 -> aa, as biblatex's extra letters."""
-    out = ""
-    while n > 0:
-        n, r = divmod(n - 1, 26)
-        out = chr(ord("a") + r) + out
-    return out
 
 
 def _read(path: Path, aux: Aux, kinds: dict[str, str], seen: set):
@@ -280,8 +271,7 @@ _BARE = {"citealp", "Citealp", "citenum"}
 NUMERIC_STYLES = {"ieee", "nature", "science", "phys", "vancouver", "lncs",
                   "trad-plain", "trad-unsrt", "trad-abbrv"}
 # Where biblatex's refsection option starts a new refsection.
-_REFSECTION_LEVELS = ["part", "chapter", "section", "subsection",
-                      "subsubsection"]
+_REFSECTION_LEVELS = ["part", *LEVELS]
 
 
 def _upper_first(text: str) -> str:
@@ -339,6 +329,9 @@ class References:
         self.compress = cite or bool(options & {"compress", "sort&compress"})
         self.separator = "; " if options & {"semicolon", "colon"} else ", "
         self.brackets = ("(", ")") if "round" in options else ("[", "]")
+        if self.biblatex:  # its numeric and alphabetic styles
+            self.separator = "; " if self.alphabetic else ", "
+            self.brackets = ("[", "]")
         # Keys that the .aux file lacks, and labels that LaTeX could not
         # number (they print ??), in order.
         self.missing_labels: list[str] = []
@@ -546,9 +539,7 @@ class References:
         if after:
             labels[-1] = f"{labels[-1]}, {after}"
         capital = _upper_first if command[0].isupper() else str
-        separator = ("; " if self.alphabetic else ", ") if self.biblatex \
-            else self.separator
-        opening, closing = ("[", "]") if self.biblatex else self.brackets
+        separator, (opening, closing) = self.separator, self.brackets
         if command in _AUTHORS:
             return capital(", ".join(filter(None, (self._authors(c, star)
                                                    for c in found))))

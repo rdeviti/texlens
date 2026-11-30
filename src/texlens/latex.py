@@ -298,12 +298,18 @@ def headings(code: CodeText, simple: dict[str, str] | None = None
     return out
 
 
-def _letter(n: int) -> str:
+def letters(n: int) -> str:
+    """1 -> a, 2 -> b, ..., 27 -> aa, as LaTeX's \\alph and biblatex's
+    extra letters count."""
     s = ""
     while n > 0:
         n, r = divmod(n - 1, 26)
-        s = chr(ord("A") + r) + s
-    return s or "0"
+        s = chr(ord("a") + r) + s
+    return s
+
+
+def _letter(n: int) -> str:
+    return letters(n).upper() or "0"
 
 
 def section_at(heads: list[Heading], pos: int) -> str:

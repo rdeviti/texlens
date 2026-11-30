@@ -35,7 +35,8 @@ from pathlib import Path
 
 from .config import CONFIG_NAME
 from .source import (BEGIN_DOCUMENT, END_DOCUMENT, NOT_CONDITIONALS,
-                     OPAQUE_ENVIRONMENTS, _display, split_comment)
+                     OPAQUE_ENVIRONMENTS, _display, expand_path,
+                     split_comment)
 
 
 class DiffError(Exception):
@@ -424,15 +425,7 @@ def walk(main: Path, values=None, hidden=None) -> Walk:
     result, preamble, in_preamble, reading = Walk(), [], True, []
 
     def expand(arg: str) -> str:
-        # A control word ends at the first non-letter; TeX drops the spaces
-        # after it, and "{}" is the usual way to end one explicitly.
-        for _ in range(5):
-            new = re.sub(r"\\([A-Za-z@]+)(?:\{\}|[ \t]*)",
-                         lambda m: macros.get(m.group(1), m.group(0)), arg)
-            if new == arg:
-                break
-            arg = new
-        return arg.strip()
+        return expand_path(arg, macros)
 
     def locate(arg: str, base: Path, tex_only=False) -> Path | None:
         for directory in (base, root):

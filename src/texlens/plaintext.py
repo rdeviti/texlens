@@ -15,8 +15,9 @@ from pathlib import Path
 from .auxfile import References, newest_source, read_aux
 from .config import Config, macro_spec
 from .latex import (LEVELS, MACRO_NAME, definitions, find_calls, headings,
-                    newtheorems, read_group, skip_spaces)
+                    letters, newtheorems, read_group, skip_spaces)
 from .source import CodeText, Document, split_comment
+from .source import _display as _shown
 from .words import BUILTIN_IGNORE
 
 # Macros dropped with their arguments: name -> mandatory arguments.
@@ -143,18 +144,30 @@ _PARAGRAPH = "\x00"  # marks \par in converted text
 _LINE = "\x01"    # a line break, as before a list item
 _INDENT = "\x02"  # a level of indentation, at the start of a line
 _BLANK = re.compile(r"\n[ \t]*\n\s*")  # a blank line, which ends a paragraph
+_LINE_BREAK = r"\\\\\*?(?:\s*\[[^\]]*\])?"  # \\, \\*, or \\[2pt]
+# Lists that LaTeX makes, as the table of contents, and the arguments of
+# their commands: they print nothing in the body, and a chapter that
+# holds nothing else, as \chapter*{Contents}\tableofcontents, gets no
+# file.
+GENERATED = {
+    "tableofcontents": 0, "listoffigures": 0, "listoftables": 0,
+    "listofalgorithms": 0, "lstlistoflistings": 0, "listoflistings": 0,
+    "listoftodos": 0, "listoftheorems": 0, "listof": 2, "printindex": 0,
+    "printglossaries": 0, "printglossary": 0, "printacronyms": 0,
+    "printnomenclature": 0, "printbibliography": 0, "bibliography": 1,
+}
 # Macros that print nothing in the body, besides those in DROPPED.
 BODY_DROPPED = {
+    **GENERATED,
     "addcontentsline": 3, "addtocontents": 2, "markboth": 2, "markright": 1,
     "thispagestyle": 1, "pagestyle": 1, "pagenumbering": 1,
-    "printbibliography": 0, "addbibresource": 1, "graphicspath": 1,
+    "addbibresource": 1, "graphicspath": 1,
     "hypersetup": 1, "definecolor": 3, "addtocounter": 2, "stepcounter": 1,
     "refstepcounter": 1, "numberwithin": 2, "captionsetup": 1, "setlist": 1,
     "crefname": 3, "Crefname": 3, "theoremstyle": 1, "frontmatter": 0,
     "mainmatter": 0, "backmatter": 0, "appendix": 0, "appendixpage": 0,
-    "addappheadtotoc": 0, "tableofcontents": 0, "listoffigures": 0,
-    "listoftables": 0, "printindex": 0, "printglossaries": 0,
-    "cleardoublepage": 0, "FloatBarrier": 0, "vfill": 0, "null": 0,
+    "addappheadtotoc": 0, "cleardoublepage": 0, "FloatBarrier": 0,
+    "vfill": 0, "null": 0,
     "qed": 0, "qedhere": 0, "makeatletter": 0, "makeatother": 0,
     "ccsdesc": 1, "received": 1, "affiliation": 1, "email": 1, "orcid": 1,
     "authornote": 1, "authornotemark": 0, "linenumbers": 0, "date": 1,
@@ -174,9 +187,6 @@ FLOATS = {
                      "sidewaystable", "margintable", "longtable"), "table"),
     "algorithm": "algorithm", "algorithm*": "algorithm",
 }
-FLOAT_NAMES = {"figure": ("figurename", "Figure"),
-               "table": ("tablename", "Table"),
-               "algorithm": ("algorithmname", "Algorithm")}
 FLOAT_LISTS = {"figure": "lof", "table": "lot", "algorithm": "loa"}
 # Display math, and the environments whose rows (ended by \\) are
 # separate formulas.
@@ -208,6 +218,9 @@ _MONTHS = ("January", "February", "March", "April", "May", "June", "July",
            "August", "September", "October", "November", "December")
 
 
+_EXPANSIONS = 10000  # macro expansions in a section: a guard against loops
+
+
 @dataclass
 class _Context:
     dropped: dict[str, int]
@@ -216,7 +229,7 @@ class _Context:
     switches: dict[str, bool]
     warnings: dict[str, str] = field(default_factory=dict)  # key -> message
     formatting: list[str] = field(default_factory=list)
-    expansions: int = 10000  # at most this many macro expansions
+    expansions: int = _EXPANSIONS
     # The whole document (texlens text):
     body: bool = False  # keep the structure: headings, lists, captions...
     refs: References | None = None
@@ -336,10 +349,7 @@ def _control_symbol(text, i, out, ctx, depth) -> int:
         end = text.find(close, i + 2)
         if end < 0:
             return i + 2
-        if symbol == "[" and ctx.body:
-            _display_rows([text[i + 2:end]], False, False, out, ctx)
-        else:
-            out.append(_math(text[i + 2:end], text[i:end + 2], ctx))
+        _formula(text[i + 2:end], text[i:end + 2], symbol == "[", out, ctx)
         return end + 2
     if symbol in ACCENTS:
         return _accent(text, i + 2, symbol, out, ctx, depth)
@@ -365,11 +375,40 @@ def _dollar_math(text, i, out, ctx) -> int:
     if end < 0:
         out.append("$")
         return i + 1
-    if delimiter == "$$" and ctx.body:
-        _display_rows([text[start:end]], False, False, out, ctx)
-    else:
-        out.append(_math(text[start:end], text[i:end + len(delimiter)], ctx))
+    _formula(text[start:end], text[i:end + len(delimiter)],
+             delimiter == "$$", out, ctx)
     return end + len(delimiter)
+
+
+def _formula(content: str, source: str, display: bool, out, ctx):
+    """Math: in the body, a display formula on a line of its own; else
+    inline, as text if texlens can write it."""
+    if display and ctx.body:
+        _display_rows([content], False, False, out, ctx)
+    else:
+        out.append(_math(content, source, ctx))
+
+
+_DEGREES = re.compile(r"\^\s*(?:\\circ|\{\s*\\circ\s*\})")  # as in 20^\circ
+_SCRIPT = re.compile(r"(?<!\\)([_^])\s*(?:\{([^{}]*)\}|([^\s{}\\]))")
+
+
+def _symbols(text: str, table: dict) -> str | None:
+    """Math with the braces that only group dropped, and its commands
+    written as the symbols of `table`; None if a script or a command is
+    left that texlens cannot write."""
+    unknown = re.search(r"(?<!\\)[_^]", text)
+    text = re.sub(r"(?<!\\)[{}]", "", text)
+    text = re.sub(r"\\([A-Za-z]+|.)",
+                  lambda m: table.get(m.group(1), m.group(0)), text)
+    return None if unknown or "\\" in text else text
+
+
+def _kept(source: str, ctx) -> str:
+    """Math kept as LaTeX, with a warning."""
+    ctx.warn("math", "math that texlens cannot write as text is kept as "
+             f"LaTeX, as in {source}")
+    return source
 
 
 def _scripts(m) -> str:
@@ -386,18 +425,10 @@ def _math(content: str, source: str, ctx: _Context) -> str:
     else the LaTeX source, with a warning."""
     if ctx.body:
         return _body_math(content, source, ctx)
-    text = re.sub(r"\^\s*(?:\\circ|\{\s*\\circ\s*\})", "°", content)
-    text = _MATH_TEXT.sub(r"\1", text)
-    text = re.sub(r"(?<!\\)([_^])\s*(?:\{([^{}]*)\}|([^\s{}\\]))", _scripts,
-                  text)
-    unknown = re.search(r"(?<!\\)[_^]", text)
-    text = re.sub(r"(?<!\\)[{}]", "", text)  # braces that only group
-    text = re.sub(r"\\([A-Za-z]+|.)",
-                  lambda m: MATH_SYMBOLS.get(m.group(1), m.group(0)), text)
-    if unknown or "\\" in text:
-        ctx.warn("math", "math that texlens cannot write as text is kept as "
-                 f"LaTeX, as in {source}")
-        return source
+    text = _MATH_TEXT.sub(r"\1", _DEGREES.sub("°", content))
+    text = _symbols(_SCRIPT.sub(_scripts, text), MATH_SYMBOLS)
+    if text is None:
+        return _kept(source, ctx)
     # Italic letters and exponents are formatting; symbols such as $\times$
     # are not.
     letters = re.sub(r"\\[A-Za-z]+", "", _MATH_TEXT.sub("", content))
@@ -467,11 +498,13 @@ _MATH_SIZES = re.compile(
     r"|mit|em|boldmath|unboldmath)(?![A-Za-z])"
     r"|\\(?:hskip|kern|mkern|mskip)\s*-?[\d.]+\s*[a-z]{2}"
     r"(?:\s*plus\s*-?[\d.]+\s*[a-z]{2})?(?:\s*minus\s*-?[\d.]+\s*[a-z]{2})?")
-_BODY_SCRIPT = re.compile(r"(?<!\\)([_^])\s*(?:\{([^{}]*)\}|([^\s{}\\]))")
 _FRACTION = re.compile(r"\\[dt]?frac\s*\{([^{}\\]*)\}\s*\{([^{}\\]*)\}")
 _ROOT = re.compile(r"\\sqrt\s*(?:\{([^{}\\]*)\}|([A-Za-z0-9]))")
 _COMPOUND = re.compile(r"[\s+\-−·×/,=<>≤≥]")  # operands that need ( )
 _SUB, _SUP = "\x03", "\x04"  # _ and ^ that texlens wrote, as in n_shell
+_TRAILING_WORD = re.compile(r"\\[A-Za-z@]+$")  # text that ends in \cdot
+_COMMAND = re.compile(r"\\([A-Za-z]+)(\s*)")
+_MARKUP = re.compile(r"[\\_^]")  # what _math_text can write
 # A relation or operator with a space on one side only, as in ε= 0.1 for
 # $\epsilon = 0.1$, where a space after \epsilon only ends its name. TeX
 # spaces both sides; a minus with a space before it only is a sign (x = -1).
@@ -491,24 +524,14 @@ def _expand_math(text: str, ctx: _Context, depth: int = 0) -> str:
             out.append(text[i:m.end()])
             i = m.end()
             continue
-        options, args, k = _arguments(text, m.end(), d.args, d.optional,
-                                      tokens=True)
-        if not d.args and text.startswith("{}", k):
-            k += 2
-        params = (options + [d.default] * d.optional)[:d.optional] + args
-
-        def parameter(p):
-            n = int(p.group(2))
-            value = params[n - 1] if n <= len(params) else ""
-            return f"{p[1]} {value}" if p[1] else value
-        body = _expand_math(re.sub(r"(\\[A-Za-z@]+)?#(\d)", parameter,
-                                   d.body), ctx, depth + 1)
+        body, k = _substitute(text, m.end(), d)
+        body = _expand_math(body, ctx, depth + 1)
         before = text[i:m.start()]
         # Keep control words apart, as \cdot\rw is not \cdotr_w.
-        if (re.search(r"\\[A-Za-z@]+$", "".join(out[-1:]) + before)
+        if (_TRAILING_WORD.search("".join(out[-1:]) + before)
                 and body[:1].isalpha()):
             body = " " + body
-        if re.search(r"\\[A-Za-z@]+$", body) and text[k:k + 1].isalpha():
+        if _TRAILING_WORD.search(body) and text[k:k + 1].isalpha():
             body += " "
         out.append(before + body)
         i = k
@@ -580,8 +603,8 @@ def _math_symbol(m) -> str:
 def _apart(m, value: str) -> str:
     """What replaces a command in math, kept apart from a control word
     right before it: \\cdot\\mathrm{x} gives \\cdot x, not \\cdotx."""
-    if value[:1].isascii() and value[:1].isalpha() and re.search(
-            r"\\[A-Za-z@]+$", m.string[:m.start()]):
+    if value[:1].isascii() and value[:1].isalpha() and _TRAILING_WORD.search(
+            m.string[:m.start()]):
         return " " + value
     return value
 
@@ -590,14 +613,16 @@ def _math_text(text: str, script) -> str:
     """Math with the commands and the scripts that texlens knows written
     as text, from the innermost groups out."""
     for _ in range(20):
-        new = re.sub(r"\\([A-Za-z]+)(\s*)", _math_symbol, text)
+        if not _MARKUP.search(text):  # as in $n$: nothing left to write
+            break
+        new = _COMMAND.sub(_math_symbol, text)
         new = _MATH_WORDS.sub(lambda m: _apart(m, m.group(1)), new)
         new = _MATH_FONT.sub(lambda m: _MATH_FONTS[m.group(1)].get(
             m.group(2) or m.group(3), m.group(2) or m.group(3)), new)
         new = _MATH_ACCENT.sub(lambda m: _apart(m, (m.group(2) or m.group(3))
                                                 + _MATH_ACCENTS[m.group(1)]),
                                new)
-        new = _BODY_SCRIPT.sub(script, new)
+        new = _SCRIPT.sub(script, new)
         new = _FRACTION.sub(lambda m: f"{_operand(m.group(1))}/"
                             f"{_operand(m.group(2))}", new)
         new = _ROOT.sub(lambda m: "√" + _operand(m.group(1) or m.group(2)),
@@ -614,7 +639,7 @@ def _body_math(content: str, source: str, ctx: _Context) -> str:
     """Math in the body as text, if texlens can write it; else its LaTeX,
     with the paper's macros expanded, and a warning."""
     expanded = _expand_math(content, ctx)
-    text = re.sub(r"\^\s*(?:\\circ|\{\s*\\circ\s*\})", "°", expanded)
+    text = _DEGREES.sub("°", expanded)
     text = re.sub(r"(?<!\\)~", " ", text)  # a tie; \sim stays ~
     text = re.sub(r"(?<!\\)\$", "", text)  # math in a \mbox in math
     text = _MATH_SIZES.sub("", text)
@@ -624,17 +649,10 @@ def _body_math(content: str, source: str, ctx: _Context) -> str:
     written = _math_text(text, _body_script)
     if _SUB in written or _SUP in written:  # x₁ and y₂, but x_1, ..., x_k
         written = _math_text(text, _ascii_script)
-    text = written
-    unknown = re.search(r"(?<!\\)[_^]", text)
-    text = re.sub(r"(?<!\\)[{}]", "", text)  # braces that only group
-    text = re.sub(r"\\([A-Za-z]+|.)", lambda m: BODY_MATH_SYMBOLS.get(
-        m.group(1), m.group(0)), text)
-    if unknown or "\\" in text:
-        kept = (f"${expanded}$" if source.startswith("\\ensuremath")
-                else source.replace(content, expanded, 1))
-        ctx.warn("math", "math that texlens cannot write as text is kept as "
-                 f"LaTeX, as in {kept}")
-        return kept
+    text = _symbols(written, BODY_MATH_SYMBOLS)
+    if text is None:
+        return _kept(f"${expanded}$" if source.startswith("\\ensuremath")
+                     else source.replace(content, expanded, 1), ctx)
     text = _LOPSIDED.sub(lambda m: f" {m.group(1)}" if m.group(1)
                          else f"{m.group(2)} ", text)
     return text.replace(_SUB, "_").replace(_SUP, "^")
@@ -699,6 +717,14 @@ def _expand(text, m, out, ctx, depth) -> int:
         ctx.warn("expansions", "too many macro expansions (a macro that "
                  "calls itself?); the text is incomplete")
         return len(text)
+    body, i = _substitute(text, i, d)
+    out.append(convert(body, ctx, depth + 1))
+    return i
+
+
+def _substitute(text: str, i: int, d) -> tuple[str, int]:
+    """The body of the macro `d` that `text` calls at `i`, with its
+    arguments in place, and where the call ends."""
     options, args, i = _arguments(text, i, d.args, d.optional, tokens=True)
     if not d.args and text.startswith("{}", i):
         i += 2  # as in \sys{}
@@ -709,9 +735,7 @@ def _expand(text, m, out, ctx, depth) -> int:
         value = params[n - 1] if n <= len(params) else ""
         # Keep \else#1 apart, as TeX does, instead of making it \elsetext.
         return f"{p[1]} {value}" if p[1] else value
-    body = re.sub(r"(\\[A-Za-z@]+)?#(\d)", parameter, d.body)
-    out.append(convert(body, ctx, depth + 1))
-    return i
+    return re.sub(r"(\\[A-Za-z@]+)?#(\d)", parameter, d.body), i
 
 
 def _macro(text, m, out, ctx, depth) -> int:
@@ -847,14 +871,6 @@ def _name(ctx: _Context, macro: str, default: str) -> str:
     return default
 
 
-def _alph(n: int) -> str:
-    s = ""
-    while n > 0:
-        n, r = divmod(n - 1, 26)
-        s = chr(ord("a") + r) + s
-    return s
-
-
 def _roman(n: int) -> str:
     out = ""
     for value, digits in ((1000, "m"), (900, "cm"), (500, "d"), (400, "cd"),
@@ -957,13 +973,18 @@ def _item(text, m, out, ctx, depth) -> int:
         ctx.lists[-1][1] += 1
         n = ctx.lists[-1][1]
         level = sum(1 for k, _ in ctx.lists if k == "enumerate")
-        label = {2: f"({_alph(n)})", 3: f"{_roman(n)}.",
-                 4: f"{_alph(n).upper()}."}.get(level, f"{n}.")
+        label = {2: f"({letters(n)})", 3: f"{_roman(n)}.",
+                 4: f"{letters(n).upper()}."}.get(level, f"{n}.")
     else:
         label = "" if kind == "description" else "-"
     indent = _INDENT * max(len(ctx.lists) - 1, 0)
     out.append(_LINE + indent + (label + " " if label else ""))
     return i
+
+
+_LABEL = r"\\label\s*\{([^{}]*)\}"
+_TAG = r"\\tag(\*?)\s*\{([^{}]*)\}"
+_NONUMBER = r"\\(?:nonumber|notag)(?![A-Za-z@])"
 
 
 def _display(content: str, env: str, out, ctx):
@@ -972,7 +993,7 @@ def _display(content: str, env: str, out, ctx):
         content = content[_arguments(content, 0, 1)[2]:]
     base = env.rstrip("*")
     rows = ([content] if base not in _ROWS
-            else _split_top(content, r"\\\\\*?(?:\s*\[[^\]]*\])?"))
+            else _split_top(content, _LINE_BREAK))
     numbered = not env.endswith("*") and base != "displaymath"
     _display_rows(rows, numbered, base in _ROWS, out, ctx)
 
@@ -982,13 +1003,11 @@ def _display_rows(rows: list[str], numbered: bool, aligned: bool, out,
     """Formulas on lines of their own, as text if texlens can write them,
     and with the numbers that the .aux file gives their labels."""
     for row in rows:
-        labels = re.findall(r"\\label\s*\{([^{}]*)\}", row)
-        tag = re.search(r"\\tag(\*?)\s*\{([^{}]*)\}", row)
+        labels = re.findall(_LABEL, row)
+        tag = re.search(_TAG, row)
         number = (numbered and labels and ctx.refs.aux is not None
-                  and not re.search(r"\\(?:nonumber|notag)(?![A-Za-z@])",
-                                    row))
-        row = re.sub(r"\\label\s*\{[^{}]*\}|\\tag\*?\s*\{[^{}]*\}"
-                     r"|\\(?:nonumber|notag)(?![A-Za-z@])", " ", row)
+                  and not re.search(_NONUMBER, row))
+        row = re.sub(f"{_LABEL}|{_TAG}|{_NONUMBER}", " ", row)
         if aligned:
             row = re.sub(r"(?<!\\)&", " ", row)
         row = " ".join(row.split())
@@ -1035,7 +1054,7 @@ def _float(text, i, env, out, ctx, depth) -> int:
             options, _, _ = _arguments(content, m.end(), 0, optional=2)
             subcaptions.append(_text(options[-1], ctx, depth)
                                if options else "")
-    subcaptions = [f"({_alph(n)}) {c}" for n, c in enumerate(subcaptions, 1)
+    subcaptions = [f"({letters(n)}) {c}" for n, c in enumerate(subcaptions, 1)
                    if c]
     for caption in captions + subcaptions:
         out.append(_PARAGRAPH + caption + _PARAGRAPH)
@@ -1043,9 +1062,7 @@ def _float(text, i, env, out, ctx, depth) -> int:
 
 
 def _float_name(kind: str, ctx) -> str:
-    macro, default = FLOAT_NAMES.get(kind, (kind + "name",
-                                            kind.capitalize()))
-    return _name(ctx, macro, default)
+    return _name(ctx, kind + "name", kind.capitalize())  # \figurename
 
 
 def _float_number(kind: str, ctx) -> str:
@@ -1094,7 +1111,7 @@ def _theorem(env, options, text, i, ctx, depth) -> str:
     return head + (f" ({note})" if note else "") + ". "
 
 
-_FIRST_LABEL = re.compile(r"\s*\\label\s*\{([^{}]*)\}")
+_FIRST_LABEL = re.compile(r"\s*" + _LABEL)
 
 
 def _theorem_number(t, text, i, ctx) -> str:
@@ -1150,7 +1167,7 @@ def _maketitle(text, m, out, ctx, depth) -> int:
     authors = []
     for source in ctx.authors:
         for author in _split_top(source, r"\\(?:and|AND)(?![A-Za-z@])"):
-            lines = _split_top(author, r"\\\\\*?(?:\s*\[[^\]]*\])?")
+            lines = _split_top(author, _LINE_BREAK)
             authors.append(", ".join(filter(None, (_text(line, ctx, depth)
                                                    for line in lines))))
     title = _text(ctx.title, ctx, depth) if ctx.title else ""
@@ -1276,8 +1293,8 @@ _STRUCTURE = {
     "captionof": _captionof, "footnote": _footnote, "footnotetext": _footnote,
     "thanks": _footnote, "maketitle": _maketitle, "title": _title,
     "author": _title, "keywords": _keywords, "newrefsection": _newrefsection,
-    **dict.fromkeys(("chapter", "section", "subsection", "subsubsection",
-                     "paragraph", "subparagraph", "part"), _heading),
+    **dict.fromkeys((*LEVELS, "paragraph", "subparagraph", "part"),
+                    _heading),
     **dict.fromkeys(("newcommand", "renewcommand", "providecommand",
                      "DeclareRobustCommand", "newrobustcmd",
                      "renewrobustcmd", "def", "gdef", "edef", "xdef", "let",
@@ -1290,13 +1307,9 @@ _STRUCTURE = {
 }
 _BODY = {
     "today": _today, "texorpdfstring": _texorpdfstring,
-    **dict.fromkeys(("ref", "eqref", "pageref", "vref", "Vref", "vpageref",
-                     "subref", "nameref", "Nameref", "autoref", "Autoref",
-                     "cref", "Cref", "cpageref", "Cpageref", "labelcref",
-                     "labelcpageref", "crefrange", "Crefrange",
-                     "cpagerefrange", "Cpagerefrange", "namecref",
-                     "nameCref", "lcnamecref", "namecrefs", "nameCrefs",
-                     "lcnamecrefs"), _reference),
+    **dict.fromkeys(set(REFERENCES) | {
+        "subref", "Nameref", "namecrefs", "nameCrefs", "lcnamecrefs"},
+        _reference),
     **dict.fromkeys(set(CITATIONS) | {
         "citeyearpar", "Citet", "Citep", "Citealt", "Citealp", "Citeauthor",
         "Textcite", "Parencite", "Autocite", "supercite"}, _citation),
@@ -1319,12 +1332,10 @@ def _lines(code: CodeText, start: int, end: int) -> str:
     out = []
     first = max(bisect.bisect_right(code.starts, start) - 1, 0)
     last = bisect.bisect_right(code.starts, end)
-    for k in range(first, min(last, len(code.lines))):
+    for k in range(first, last):
         line, lo = code.lines[k], code.starts[k]
         hi = code.starts[k + 1] - 1 if k + 1 < len(code.starts) \
             else len(code.text)
-        if hi < start or lo > end:
-            continue
         segment = code.text[max(lo, start):min(hi, end)]
         commented = not line.opaque and split_comment(line.text)[1] != ""
         if commented and not segment.strip():
@@ -1424,13 +1435,6 @@ _PART = re.compile(r"\\\\|\\part(?![A-Za-z@])\*?")
 _LEVEL_NAMES = {level: name for name, level in LEVELS.items()}
 
 
-def _shown(path: Path, root: Path) -> str:
-    try:
-        return Path(os.path.relpath(path, root)).as_posix()
-    except ValueError:  # on another drive (Windows)
-        return str(path)
-
-
 def _slug(text: str) -> str:
     """A file name for a title, as "garden-snails" for "Garden Snails"."""
     text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore")
@@ -1470,7 +1474,7 @@ def _part_start(code: CodeText, lo: int, hi: int) -> int:
         if m.group(0) == "\\\\":
             continue
         _, args, end = _arguments(code.masked, m.end(), 1, optional=1)
-        between = re.sub(r"\\label\s*\{[^{}]*\}|\\(?:clear|cleardouble|new)"
+        between = re.sub(_LABEL + r"|\\(?:clear|cleardouble|new)"
                          r"page(?![A-Za-z@])|\\(?:appendix|phantomsection)"
                          r"(?![A-Za-z@])", "", code.masked[end:hi])
         if args and not between.strip():
@@ -1478,18 +1482,21 @@ def _part_start(code: CodeText, lo: int, hi: int) -> int:
     return start
 
 
-def _convert_part(code: CodeText, start: int, end: int, heads, ctx) -> str:
-    """The text between two positions, with the headings in it."""
-    out, pos = [], start
+def _convert_part(code: CodeText, start: int, end: int, heads,
+                  ctx) -> tuple[str, list[str]]:
+    """The text between two positions, with the headings in it, and the
+    lines of those headings."""
+    out, lines, pos = [], [], start
     ctx.lists = []  # lists do not run from one chapter into the next
     for h in heads:
-        ctx.expansions = 10000  # a budget for each section
+        ctx.expansions = _EXPANSIONS  # a budget for each section
         out.append(convert(_lines(code, pos, h.pos), ctx))
-        out.append(_PARAGRAPH + _heading_line(h, ctx) + _PARAGRAPH)
+        lines.append(_heading_line(h, ctx))
+        out.append(_PARAGRAPH + lines[-1] + _PARAGRAPH)
         pos = h.end
-    ctx.expansions = 10000
+    ctx.expansions = _EXPANSIONS
     out.append(convert(_lines(code, pos, end), ctx))
-    return _layout("".join(out))
+    return _layout("".join(out)), lines
 
 
 def _heading_line(h, ctx) -> str:
@@ -1506,17 +1513,12 @@ def _heading_line(h, ctx) -> str:
         if LEVELS.get(t.within, -1) >= h.level:
             ctx.counters[t.counter] = 0
     if h.level == 0:
-        for kind in FLOAT_NAMES:
+        for kind in FLOAT_LISTS:
             ctx.counters[kind] = 0
     return f"{_text(h.number, ctx, 0)} {title}".strip()
 
 
-# What prints a list that LaTeX makes: a chapter that holds nothing else,
-# as \chapter*{Contents}\tableofcontents, gets no file.
-_GENERATED = re.compile(
-    r"\\(?:tableofcontents|listof(?:[a-z]+)?|lstlistoflistings|printindex"
-    r"|printglossar(?:y|ies)|printacronyms|printnomenclature|bibliography"
-    r"|printbibliography)(?![A-Za-z])")
+_GENERATED = re.compile(r"\\(?:" + "|".join(GENERATED) + r")(?![A-Za-z])")
 
 
 def document(doc: Document, cfg: Config, aux=None) -> DocumentText:
@@ -1575,7 +1577,7 @@ def document(doc: Document, cfg: Config, aux=None) -> DocumentText:
     out, names = [], set()
     for start, end, chapter in bounds:
         inside = [h for h in heads if start <= h.pos < end]
-        text = _convert_part(code, start, end, inside, ctx)
+        text, lines = _convert_part(code, start, end, inside, ctx)
         if (chapter is not None and "\n\n" not in text.strip()
                 and _GENERATED.search(code.masked, start, end)):
             continue  # only a table of contents, a list, or a bibliography
@@ -1590,7 +1592,7 @@ def document(doc: Document, cfg: Config, aux=None) -> DocumentText:
             name = "-".join(filter(None, (re.sub(r"[^A-Za-z0-9.]+", "-",
                                                  number).strip("-"), slug)))
             name = name or "chapter"
-            title = f"{number} {_text(chapter.title, ctx, 0)}".strip()
+            title = lines[inside.index(chapter)]
         unique, n = name, 1
         while unique in names:
             n += 1
