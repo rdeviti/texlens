@@ -418,6 +418,23 @@ class TextTest(TextCase):
         self.assertIn("kept as LaTeX, as in \\[\\begin{array}{c} "
                       "\\ensuremath{\\mathcal{G}}", result.warnings[1])
 
+    def test_tilde_in_math(self):
+        # A tie in math is a space, but \sim prints ~.
+        text = self.single("About $\\sim$2 snails, $s \\sim \\mathcal{S}$, "
+                           "${\\sim}3\\times$ and $a~b$.")
+        self.assertEqual(text, "About ~2 snails, s ~ 𝒮, ~3× and a b.")
+
+    def test_spaces_around_relations_in_math(self):
+        # A space after a command only ends its name, but TeX spaces
+        # relations on both sides: one space gives two.
+        text = self.single("$\\epsilon = 0.1$, $\\eta \\geq 7$, $w= 12$, "
+                           "$\\theta + \\phi$, $x =1$, $x = -1$, $a\\cdot b$, "
+                           "$2\\times 10^6$, $x_{i=1}$, $\\Omega = (a, b)$, "
+                           "$g := f(x)$, $g:= f(x)$.")
+        self.assertEqual(text, "ε = 0.1, η ≥ 7, w = 12, θ + φ, x = 1, "
+                               "x = -1, a·b, 2×10⁶, x_(i=1), Ω = (a, b), "
+                               "g := f(x), g := f(x).")
+
     def test_commands_that_print_nothing_or_one_argument(self):
         text = self.single(
             "\\rule{\\linewidth}{0.4pt}Moss\\afterpage{\\clearpage} "

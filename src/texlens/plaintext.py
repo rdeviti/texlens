@@ -472,6 +472,12 @@ _FRACTION = re.compile(r"\\[dt]?frac\s*\{([^{}\\]*)\}\s*\{([^{}\\]*)\}")
 _ROOT = re.compile(r"\\sqrt\s*(?:\{([^{}\\]*)\}|([A-Za-z0-9]))")
 _COMPOUND = re.compile(r"[\s+\-−·×/,=<>≤≥]")  # operands that need ( )
 _SUB, _SUP = "\x03", "\x04"  # _ and ^ that texlens wrote, as in n_shell
+# A relation or operator with a space on one side only, as in ε= 0.1 for
+# $\epsilon = 0.1$, where a space after \epsilon only ends its name. TeX
+# spaces both sides; a minus with a space before it only is a sign (x = -1).
+_RELATIONS = "=<>≤≥≠≈≡≅≃∈∉∋⊂⊆⊃⊇→←⇒⇐⇔↦⟹⟺∝"
+_LOPSIDED = re.compile(rf"(?<=[^\s(\[{{:<>=!])(:=|[{_RELATIONS}+\-−·×±∓∪∩⊕⊗])(?= )"
+                       rf"|(?<= )(:=|[{_RELATIONS}])(?=[^\s,;.)\]}}])")
 
 
 def _expand_math(text: str, ctx: _Context, depth: int = 0) -> str:
@@ -574,6 +580,7 @@ def _body_math(content: str, source: str, ctx: _Context) -> str:
     with the paper's macros expanded, and a warning."""
     expanded = _expand_math(content, ctx)
     text = re.sub(r"\^\s*(?:\\circ|\{\s*\\circ\s*\})", "°", expanded)
+    text = re.sub(r"(?<!\\)~", " ", text)  # a tie; \sim stays ~
     text = re.sub(r"(?<!\\)\$", "", text)  # math in a \mbox in math
     text = _MATH_SIZES.sub("", text)
     # TeX ignores spaces in math: none before a closing delimiter (⟨u⟩).
@@ -607,7 +614,9 @@ def _body_math(content: str, source: str, ctx: _Context) -> str:
         ctx.warn("math", "math that texlens cannot write as text is kept as "
                  f"LaTeX, as in {kept}")
         return kept
-    return text.replace("~", " ").replace(_SUB, "_").replace(_SUP, "^")
+    text = _LOPSIDED.sub(lambda m: f" {m.group(1)}" if m.group(1)
+                         else f"{m.group(2)} ", text)
+    return text.replace(_SUB, "_").replace(_SUP, "^")
 
 
 def _conditional(text, m, out, ctx, depth) -> int:
@@ -777,7 +786,7 @@ def _tidy(text: str, body: bool = False) -> str:
     text = re.sub(r"\s+", " ", text).strip()
     # Spaces left by a dropped \cite, but not the one before an ellipsis
     # (nor, in the body, the one before the ? of a missing reference).
-    text = re.sub(r" +(?!\.\.\.)([.,;:!)\]])" if body
+    text = re.sub(r" +(?!\.\.\.|:=)([.,;:!)\]])" if body
                   else r" +(?!\.\.\.)([.,;:!?)\]])", r"\1", text)
     return re.sub(r"([(\[]) +", r"\1", text)
 
